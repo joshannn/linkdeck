@@ -1,0 +1,56 @@
+# Environment files and credentials
+.env
+.env.*
+!.env.example
+*.pfx
+*.p12
+*.pem
+*.key
+*.keystore
+*.jks
+secrets/
+credentials/
+
+# Android / Gradle
+**/.gradle/
+**/.kotlin/
+**/build/
+**/local.properties
+**/.externalNativeBuild/
+**/.cxx/
+*.iml
+
+# .NET / Visual Studio
+**/bin/
+**/obj/
+**/.vs/
+**/TestResults/
+*.user
+*.suo
+*.cache
+*.log
+*.tmp
+*.dmp
+**/captures/
+**/out/
+
+# Installer generated outputs
+packaging/windows/publish/
+packaging/windows/build-output*/
+
+# Operating system / editor junk
+.DS_Store
+Thumbs.db
+Desktop.ini
+.idea/
+.vscode/
+node_modules/
+dist/
+target/
+
+# Local-only source archive and third-party reference copy
+/archive/
+/references/
+
+# Build/release binaries are distributed as GitHub Release assets, not in Git history.
+/distribution/releases/*
