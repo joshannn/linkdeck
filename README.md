@@ -7,9 +7,9 @@ This GitHub repository contains the installable builds and release documentation
 ## Downloads
 
 - [Android APK — v1.0.0](releases/LinkDeck-Android-v1.0.0.apk)
-- [Windows x64 application](releases/LinkDeck-Windows-x64.exe)
+- [Windows setup installer — v1.0.0](releases/LinkDeck-Setup-1.0.0.exe)
 
-The Android package is built from the debug variant (`com.linkdeck.debug`), but is named with the app version for easier identification. The Windows build is a self-contained, single-file executable. It can be run directly; this repository does not currently include an MSI or setup wizard.
+The Android package is built from the debug variant (`com.linkdeck.debug`), but is named with the app version for easier identification. The Windows setup installs the self-contained x64 app per-user. It adds a Start Menu shortcut, offers an optional desktop shortcut, and registers an uninstaller.
 
 ## Install
 
@@ -25,7 +25,7 @@ Android may ask you to allow installation from the app used to open the APK. Gra
 
 ### Windows
 
-Run `releases\LinkDeck-Windows-x64.exe`. LinkDeck runs in the system tray. Windows Firewall may need an inbound rule for TCP/UDP port `17160`; the app provides a firewall setup action that may require administrator privileges.
+Run `releases\LinkDeck-Setup-1.0.0.exe` and follow the setup wizard. LinkDeck runs in the system tray after launch. Windows Firewall may need an inbound rule for TCP/UDP port `17160`; the app provides a firewall setup action that may require administrator privileges. The installer does not change firewall settings automatically.
 
 ## Pair and connect
 

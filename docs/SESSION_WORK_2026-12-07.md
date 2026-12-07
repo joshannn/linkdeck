@@ -78,15 +78,16 @@ Clipboard checks used synthetic strings. The prior clipboard content was not rec
 ## Artifacts
 
 - Android APK: `releases/LinkDeck-Android-v1.0.0.apk`
-- Windows executable: `releases/LinkDeck-Windows-x64.exe`
-- The Windows output is a runnable executable; no separate MSI or setup installer was generated.
+- Windows installer: `releases/LinkDeck-Setup-1.0.0.exe` (52,515,734 bytes).
+- The installer is an x64, self-contained, per-user setup with Start Menu shortcut, optional desktop shortcut, and uninstaller registration. It does not automatically change Windows Firewall rules.
+- Installer compilation succeeded with Inno Setup 7.1.1. The setup was not installed as part of this packaging step.
 
 ## Remaining validation
 
 - Exercise each power action on a safe/available host and confirm both the Windows result and mobile acknowledgement.
 - Verify always-on two-way clipboard behavior under Android's background restrictions, across screen-off and process-recreation cases. Current live result confirms foreground/reopen catch-up, not unrestricted background reads.
 - Continue full feature regression on the actual host/player combinations in use. This session did not validate every LinkDeck module or every third-party media player.
-- Consider a packaged Windows installer if installation/upgrade shortcuts and firewall configuration should be delivered as a setup experience.
+- Install and smoke-check the setup on a clean Windows account/device; the packaging output itself has been generated but not exercised through installation/uninstallation.
 
 ## Add the remaining Antigravity history
 
