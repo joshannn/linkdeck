@@ -1,0 +1,555 @@
+using System;
+using System.Drawing;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Windows.Forms;
+using LinkDeck.App.Forms;
+using LinkDeck.Core.Config;
+using LinkDeck.Core.Helpers;
+using LinkDeck.Core.Logging;
+using LinkDeck.Core.Plugins;
+using LinkDeck.Core.Protocol;
+
+namespace LinkDeck.App
+{
+    /// <summary>
+    /// Root application context managing the Windows system tray lifecycle,
+    /// notification icon states, context menus, global hotkeys, and core plugin services.
+    /// </summary>
+    public class TrayApplicationContext : ApplicationContext
+    {
+        private readonly SynchronizationContext _uiSyncContext;
+        private readonly NotifyIcon _notifyIcon;
+        private readonly ContextMenuStrip _contextMenu;
+
+        private readonly AppSettings _appSettings;
+        private readonly DeviceStore _deviceStore;
+        private readonly CertificateManager _certificateManager;
+        private readonly TlsManager _tlsManager;
+        private readonly PairingManager _pairingManager;
+        private readonly FileTransferManager _fileTransferManager;
+        private readonly ConnectionManager _connectionManager;
+        private readonly DiscoveryManager _discoveryManager;
+        private readonly AudioManager _audioManager;
+        private readonly MediaSessionManager _mediaSessionManager;
+        private readonly GlobalHotkeyManager _hotkeyManager;
+        private readonly PluginManager _pluginManager;
+
+        // Plugins
+        private readonly MediaPlugin _mediaPlugin;
+        private readonly VolumePlugin _volumePlugin;
+        private readonly ClipboardPlugin _clipboardPlugin;
+        private readonly PowerPlugin _powerPlugin;
+        private readonly InputPlugin _inputPlugin;
+        private readonly NotificationPlugin _notificationPlugin;
+        private readonly FilePlugin _filePlugin;
+        private readonly StatusPlugin _statusPlugin;
+        private readonly CommandPlugin _commandPlugin;
+        private readonly PhonePlugin _phonePlugin;
+        private readonly FindPhonePlugin _findPhonePlugin;
+        private readonly ScreenshotPlugin _screenshotPlugin;
+        private readonly ScreenSharePlugin _screenSharePlugin;
+        private readonly WolPlugin _wolPlugin;
+        private readonly MicPlugin _micPlugin;
+        private readonly LockPlugin _lockPlugin;
+        private readonly PingPlugin _pingPlugin;
+
+        private SettingsForm? _settingsForm;
+        private MediaFlyout? _mediaFlyout;
+        private PairingForm? _activePairingForm;
+
+        private Icon _iconConnected = SystemIcons.Application;
+        private Icon _iconDisconnected = SystemIcons.Information;
+        private Icon _iconPairing = SystemIcons.Question;
+
+        public TrayApplicationContext()
+        {
+            _uiSyncContext = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
+            FileLogger.Info("TrayApp", "Starting LinkDeck Windows application");
+
+            // 1. Initialize configuration and stores
+            _appSettings = new AppSettings();
+            _deviceStore = new DeviceStore();
+            MigrateScreenShareCapability();
+
+            // 2. Security and certificates
+            _certificateManager = new CertificateManager();
+            var localCert = _certificateManager.GetOrCreateCertificate(_appSettings.Data.DeviceId);
+            _tlsManager = new TlsManager(localCert);
+
+            // 3. Pairing and File Transfer managers
+            _pairingManager = new PairingManager(_deviceStore);
+            _fileTransferManager = new FileTransferManager(_tlsManager, _appSettings.Data.ReceiveFolder);
+
+            // 4. Central connection and discovery coordinators
+            _connectionManager = new ConnectionManager(_tlsManager, _pairingManager, _appSettings);
+            _discoveryManager = new DiscoveryManager(
+                _appSettings.Data.DeviceId,
+                _appSettings.Data.DeviceName,
+                _appSettings.Data.EnabledPlugins
+            );
+
+            // 5. System helpers
+            _audioManager = new AudioManager();
+            _mediaSessionManager = new MediaSessionManager();
+            _hotkeyManager = new GlobalHotkeyManager();
+
+            // 6. Instantiate all 16 feature plugins
+            _mediaPlugin = new MediaPlugin(_mediaSessionManager, _connectionManager, _fileTransferManager);
+            _volumePlugin = new VolumePlugin(_audioManager, _connectionManager);
+            _clipboardPlugin = new ClipboardPlugin(_appSettings, _connectionManager, _fileTransferManager);
+            _powerPlugin = new PowerPlugin(_appSettings);
+            _inputPlugin = new InputPlugin();
+            _notificationPlugin = new NotificationPlugin(_connectionManager);
+            _filePlugin = new FilePlugin(_appSettings, _connectionManager, _fileTransferManager);
+            _statusPlugin = new StatusPlugin(_connectionManager, _audioManager);
+            _commandPlugin = new CommandPlugin(_appSettings);
+            _phonePlugin = new PhonePlugin(_connectionManager);
+            _findPhonePlugin = new FindPhonePlugin(_connectionManager);
+            _screenshotPlugin = new ScreenshotPlugin(_fileTransferManager);
+            _screenSharePlugin = new ScreenSharePlugin(_tlsManager);
+            _wolPlugin = new WolPlugin();
+            _micPlugin = new MicPlugin(_audioManager, _connectionManager);
+            _lockPlugin = new LockPlugin(_connectionManager);
+            _pingPlugin = new PingPlugin(_connectionManager);
+
+            // 7. Register plugins in PluginManager
+            _pluginManager = new PluginManager(_appSettings, _deviceStore);
+            _pluginManager.RegisterPlugin(_mediaPlugin);
+            _pluginManager.RegisterPlugin(_volumePlugin);
+            _pluginManager.RegisterPlugin(_clipboardPlugin);
+            _pluginManager.RegisterPlugin(_powerPlugin);
+            _pluginManager.RegisterPlugin(_inputPlugin);
+            _pluginManager.RegisterPlugin(_notificationPlugin);
+            _pluginManager.RegisterPlugin(_filePlugin);
+            _pluginManager.RegisterPlugin(_statusPlugin);
+            _pluginManager.RegisterPlugin(_commandPlugin);
+            _pluginManager.RegisterPlugin(_phonePlugin);
+            _pluginManager.RegisterPlugin(_findPhonePlugin);
+            _pluginManager.RegisterPlugin(_screenshotPlugin);
+            _pluginManager.RegisterPlugin(_screenSharePlugin);
+            _pluginManager.RegisterPlugin(_wolPlugin);
+            _pluginManager.RegisterPlugin(_micPlugin);
+            _pluginManager.RegisterPlugin(_lockPlugin);
+            _pluginManager.RegisterPlugin(_pingPlugin);
+
+            // Route packets from ConnectionManager to PluginManager
+            _connectionManager.PacketReceived += (conn, packet) =>
+            {
+                _ = _pluginManager.RoutePacketAsync(conn, packet);
+            };
+
+            // 8. Load tray icons
+            LoadIcons();
+
+            // 9. Build context menu and NotifyIcon
+            _contextMenu = BuildContextMenu();
+            _notifyIcon = new NotifyIcon
+            {
+                Icon = _iconDisconnected,
+                ContextMenuStrip = _contextMenu,
+                Text = "LinkDeck - Disconnected",
+                Visible = true
+            };
+            _notifyIcon.DoubleClick += (s, e) => ShowSettings();
+
+            // 10. Wire events
+            WireEvents();
+
+            // 11. Start services asynchronously
+            StartServicesAsync();
+        }
+
+        private void LoadIcons()
+        {
+            try
+            {
+                var asm = Assembly.GetExecutingAssembly();
+                var resDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Resources");
+
+                string pathConn = Path.Combine(resDir, "tray_connected.ico");
+                string pathDisc = Path.Combine(resDir, "tray_disconnected.ico");
+                string pathPair = Path.Combine(resDir, "tray_pairing.ico");
+
+                _iconConnected = File.Exists(pathConn) ? new Icon(pathConn) : SystemIcons.Application;
+                _iconDisconnected = File.Exists(pathDisc) ? new Icon(pathDisc) : SystemIcons.Information;
+                _iconPairing = File.Exists(pathPair) ? new Icon(pathPair) : SystemIcons.Question;
+            }
+            catch (Exception ex)
+            {
+                FileLogger.Warning("TrayApp", $"Error loading custom icons: {ex.Message}");
+                _iconConnected = SystemIcons.Application;
+                _iconDisconnected = SystemIcons.Information;
+                _iconPairing = SystemIcons.Question;
+            }
+        }
+
+        private void MigrateScreenShareCapability()
+        {
+            if (_appSettings.Data.ScreenShareCapabilityMigrationComplete) return;
+
+            if (!_appSettings.Data.EnabledPlugins.Contains("screen", StringComparer.OrdinalIgnoreCase))
+                _appSettings.Data.EnabledPlugins.Add("screen");
+
+            foreach (var device in _deviceStore.GetAll())
+            {
+                if (device.EnabledPlugins.Count == 0 || device.EnabledPlugins.Contains("screen", StringComparer.OrdinalIgnoreCase))
+                    continue;
+                _deviceStore.SaveDevice(device with { EnabledPlugins = device.EnabledPlugins.Append("screen").ToList() });
+            }
+
+            _appSettings.Data.ScreenShareCapabilityMigrationComplete = true;
+            _appSettings.Save();
+        }
+
+        private ContextMenuStrip BuildContextMenu()
+        {
+            var menu = new ContextMenuStrip();
+
+            var statusItem = new ToolStripMenuItem("LinkDeck: Disconnected") { Enabled = false };
+            menu.Items.Add(statusItem);
+            menu.Items.Add(new ToolStripSeparator());
+
+            var mediaItem = new ToolStripMenuItem("Phone Media Controller...", null, (s, e) => ShowMediaFlyout());
+            menu.Items.Add(mediaItem);
+
+            var findPhoneItem = new ToolStripMenuItem("Find My Phone", null, (s, e) => FindMyPhone());
+            menu.Items.Add(findPhoneItem);
+
+            var sendClipItem = new ToolStripMenuItem("Send Clipboard to Phone", null, (s, e) => SendClipboardToPhone());
+            menu.Items.Add(sendClipItem);
+
+            var getClipItem = new ToolStripMenuItem("Get Phone Clipboard", null, (s, e) => GetPhoneClipboard());
+            menu.Items.Add(getClipItem);
+
+            var sendFileItem = new ToolStripMenuItem("Send File to Phone...", null, (s, e) => SendFileToPhone());
+            menu.Items.Add(sendFileItem);
+
+            var muteMicItem = new ToolStripMenuItem("Toggle Microphone Mute", null, (s, e) => _micPlugin.ToggleMic());
+            menu.Items.Add(muteMicItem);
+
+            menu.Items.Add(new ToolStripSeparator());
+
+            var settingsItem = new ToolStripMenuItem("Settings...", null, (s, e) => ShowSettings());
+            settingsItem.Font = new Font(settingsItem.Font, FontStyle.Bold);
+            menu.Items.Add(settingsItem);
+
+            var exitItem = new ToolStripMenuItem("Exit LinkDeck", null, (s, e) => ExitApp());
+            menu.Items.Add(exitItem);
+
+            return menu;
+        }
+
+        private void PostToUi(Action action)
+        {
+            _uiSyncContext.Post(_ =>
+            {
+                try { action(); }
+                catch (Exception ex) { FileLogger.Warning("TrayApp", $"UI callback error: {ex.Message}"); }
+            }, null);
+        }
+
+        private void WireEvents()
+        {
+            _screenSharePlugin.IncomingShareRequested += (connection, direction, port, sourceWidth, sourceHeight) =>
+            {
+                PostToUi(() => HandleScreenShareRequest(connection, direction, port, sourceWidth, sourceHeight));
+            };
+
+            _connectionManager.DeviceConnected += conn =>
+            {
+                PostToUi(() =>
+                {
+                    UpdateTrayStatus();
+                    _notifyIcon.ShowBalloonTip(3000, "LinkDeck Connected", $"Connected to {conn.RemoteDeviceName ?? "Phone"}", ToolTipIcon.Info);
+                });
+            };
+
+            _connectionManager.DeviceDisconnected += (conn, reason) =>
+            {
+                PostToUi(UpdateTrayStatus);
+            };
+
+            _discoveryManager.DeviceDiscovered += dev =>
+            {
+                var paired = _pairingManager.GetPairedDevice(dev.DeviceId);
+                if (paired != null && !_connectionManager.GetActiveConnections().ContainsKey(dev.DeviceId))
+                {
+                    _ = _connectionManager.ConnectToDeviceAsync(dev.Host, dev.Port, paired.CertFingerprint);
+                }
+            };
+
+            _pairingManager.PairingRequested += (devId, devName, code) =>
+            {
+                PostToUi(() => ShowPairingDialog(devId, devName, code));
+            };
+
+            _phonePlugin.IncomingCallChanged += call =>
+            {
+                if (call != null && call.EventState == "ringing")
+                {
+                    PostToUi(() =>
+                    {
+                        string primaryDevId = _connectionManager.GetActiveConnections().Keys.FirstOrDefault() ?? "";
+                        var popup = new NotificationPopup(_phonePlugin, primaryDevId, call.Name, call.Number, isCall: true);
+                        popup.Show();
+                    });
+                }
+            };
+
+            _filePlugin.FileReceived += (fileName, path) =>
+            {
+                PostToUi(() => _notifyIcon.ShowBalloonTip(4000, "File Received", $"{fileName} saved to {path}", ToolTipIcon.Info));
+            };
+
+            _powerPlugin.PowerCommandReceived += (action, delay) =>
+            {
+                PostToUi(() => _notifyIcon.ShowBalloonTip(5000, "Power Command Warning", $"Remote command '{action}' will execute in {delay} seconds. Double-click tray to cancel.", ToolTipIcon.Warning));
+            };
+
+            // Register global hotkeys if configured
+            SetupHotkeys();
+        }
+
+        private void HandleScreenShareRequest(DeviceConnection connection, string direction, int port, int sourceWidth, int sourceHeight)
+        {
+            if (direction == "pc_to_phone")
+            {
+                var result = MessageBox.Show(
+                    $"{connection.RemoteDeviceName ?? "A paired phone"} wants to view and control this PC screen. Allow this session?",
+                    "LinkDeck Screen Share",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Warning);
+                if (result == DialogResult.Yes)
+                    _screenSharePlugin.AcceptPcShare(connection, port, allowPhoneInput: true);
+                else
+                    _screenSharePlugin.RejectShare(connection);
+                return;
+            }
+
+            if (direction == "phone_to_pc")
+            {
+                var result = MessageBox.Show(
+                    $"{connection.RemoteDeviceName ?? "A paired phone"} wants to share its screen with this PC. Allow viewing? Remote control stays off until enabled in the viewer and on the phone.",
+                    "LinkDeck Screen Share",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Warning);
+                if (result != DialogResult.Yes)
+                {
+                    _screenSharePlugin.RejectShare(connection);
+                    return;
+                }
+
+                try
+                {
+                    _screenSharePlugin.AcceptPhoneShare(connection, sourceWidth, sourceHeight);
+                    var viewer = new ScreenShareForm(_screenSharePlugin, connection);
+                    viewer.Show();
+                }
+                catch (Exception ex)
+                {
+                    FileLogger.Error("ScreenShare", "Could not open the phone screen viewer", ex);
+                    MessageBox.Show(this.MainForm, $"Could not start screen sharing: {ex.Message}", "LinkDeck", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    _screenSharePlugin.RejectShare(connection, "Could not start the viewer");
+                }
+                return;
+            }
+
+            _screenSharePlugin.RejectShare(connection, "Unknown screen-sharing direction");
+        }
+
+        private void SetupHotkeys()
+        {
+            try
+            {
+                // Play/Pause: Ctrl + Alt + Space
+                _hotkeyManager.RegisterHotkey(
+                    GlobalHotkeyManager.MOD_CONTROL | GlobalHotkeyManager.MOD_ALT,
+                    0x20, // VK_SPACE
+                    () =>
+                    {
+                        var devId = _connectionManager.GetActiveConnections().Keys.FirstOrDefault();
+                        if (devId != null)
+                        {
+                            bool playing = _mediaPlugin.LastPhoneMediaState?.IsPlaying ?? false;
+                            _mediaPlugin.SendCommandToPhone(devId, playing ? "pause" : "play");
+                        }
+                    },
+                    out _
+                );
+
+                // Mic mute: Ctrl + Alt + M
+                _hotkeyManager.RegisterHotkey(
+                    GlobalHotkeyManager.MOD_CONTROL | GlobalHotkeyManager.MOD_ALT,
+                    0x4D, // VK_M
+                    () => _micPlugin.ToggleMic(),
+                    out _
+                );
+            }
+            catch (Exception ex)
+            {
+                FileLogger.Warning("TrayApp", $"Hotkey registration error: {ex.Message}");
+            }
+        }
+
+        private async void StartServicesAsync()
+        {
+            try
+            {
+                await _mediaSessionManager.InitializeAsync().ConfigureAwait(false);
+                await _pluginManager.InitializeAllAsync().ConfigureAwait(false);
+                _connectionManager.Start();
+                _discoveryManager.Start();
+                FileLogger.Info("TrayApp", "All background services started successfully");
+            }
+            catch (Exception ex)
+            {
+                FileLogger.Error("TrayApp", "Failed to start services", ex);
+            }
+        }
+
+        private void UpdateTrayStatus()
+        {
+            var active = _connectionManager.GetActiveConnections();
+            if (active.Count > 0)
+            {
+                var firstDev = active.Values.First();
+                string name = firstDev.RemoteDeviceName ?? "Phone";
+                _notifyIcon.Icon = _iconConnected;
+                _notifyIcon.Text = $"LinkDeck - Connected: {name}";
+                _contextMenu.Items[0].Text = $"Connected: {name}";
+            }
+            else
+            {
+                _notifyIcon.Icon = _iconDisconnected;
+                _notifyIcon.Text = "LinkDeck - Disconnected";
+                _contextMenu.Items[0].Text = "LinkDeck: No device connected";
+            }
+        }
+
+        private void ShowPairingDialog(string deviceId, string deviceName, string code)
+        {
+            _notifyIcon.Icon = _iconPairing;
+            _activePairingForm?.Close();
+            _activePairingForm = new PairingForm(_pairingManager, deviceId, deviceName, code);
+
+            if (_activePairingForm.ShowDialog() == DialogResult.OK)
+            {
+                _connectionManager.AcceptPairing(deviceId, deviceName);
+            }
+            else
+            {
+                _connectionManager.RejectPairing(deviceId, "User rejected pairing");
+            }
+
+            UpdateTrayStatus();
+        }
+
+        private void ShowSettings()
+        {
+            if (_settingsForm == null || _settingsForm.IsDisposed)
+            {
+                _settingsForm = new SettingsForm(
+                    _appSettings,
+                    _deviceStore,
+                    _connectionManager,
+                    _pingPlugin,
+                    _pluginManager
+                );
+            }
+            _settingsForm.Show();
+            _settingsForm.BringToFront();
+        }
+
+        private void ShowMediaFlyout()
+        {
+            string? devId = _connectionManager.GetActiveConnections().Keys.FirstOrDefault();
+            if (_mediaFlyout == null || _mediaFlyout.IsDisposed)
+            {
+                _mediaFlyout = new MediaFlyout(_mediaPlugin, _volumePlugin, devId);
+            }
+            _mediaFlyout.Show();
+            _mediaFlyout.BringToFront();
+        }
+
+        private void FindMyPhone()
+        {
+            string? devId = _connectionManager.GetActiveConnections().Keys.FirstOrDefault();
+            if (devId != null)
+            {
+                _findPhonePlugin.RingPhone(devId);
+            }
+            else
+            {
+                MessageBox.Show("No paired phone is currently connected.", "Find My Phone", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+        }
+
+        private void SendClipboardToPhone()
+        {
+            string? devId = _connectionManager.GetActiveConnections().Keys.FirstOrDefault();
+            if (devId != null)
+            {
+                string text = Clipboard.GetText();
+                if (!string.IsNullOrEmpty(text))
+                {
+                    _clipboardPlugin.SendSpecificTextToDevice(devId, text);
+                    _notifyIcon.ShowBalloonTip(2000, "Clipboard Sent", "Clipboard content sent to phone", ToolTipIcon.Info);
+                }
+            }
+        }
+
+        private void GetPhoneClipboard()
+        {
+            string? devId = _connectionManager.GetActiveConnections().Keys.FirstOrDefault();
+            if (devId != null)
+            {
+                _clipboardPlugin.RequestRemoteClipboard(devId);
+            }
+        }
+
+        private async void SendFileToPhone()
+        {
+            string? devId = _connectionManager.GetActiveConnections().Keys.FirstOrDefault();
+            if (devId == null)
+            {
+                MessageBox.Show("No phone is currently connected.", "Send File", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            using var ofd = new OpenFileDialog
+            {
+                Title = "Select File to Send to Phone",
+                Filter = "All Files (*.*)|*.*"
+            };
+
+            if (ofd.ShowDialog() == DialogResult.OK)
+            {
+                _notifyIcon.ShowBalloonTip(3000, "Sending File", $"Sending {Path.GetFileName(ofd.FileName)}...", ToolTipIcon.Info);
+                await _filePlugin.SendFileToPhoneAsync(devId, ofd.FileName);
+            }
+        }
+
+        private void ExitApp()
+        {
+            FileLogger.Info("TrayApp", "Exiting LinkDeck Windows application");
+            _notifyIcon.Visible = false;
+            _notifyIcon.Dispose();
+
+            _discoveryManager.Stop();
+            _discoveryManager.Dispose();
+
+            _connectionManager.Stop();
+            _connectionManager.Dispose();
+
+            _hotkeyManager.Dispose();
+            _mediaSessionManager.Dispose();
+            _audioManager.Dispose();
+
+            _ = _pluginManager.ShutdownAllAsync();
+
+            Application.Exit();
+        }
+    }
+}

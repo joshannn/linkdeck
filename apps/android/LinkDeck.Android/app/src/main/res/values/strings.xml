@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">LinkDeck</string>
+    <string name="device_admin_label">LinkDeck Remote Lock</string>
+    <string name="device_admin_description">Allows your paired PC to lock your phone screen remotely.</string>
+    <string name="screen_share_accessibility_description">Allows LinkDeck to perform touch gestures during a screen-sharing session after you enable remote input.</string>
+    <string name="remote_keyboard_subtype">LinkDeck remote text input</string>
+</resources>

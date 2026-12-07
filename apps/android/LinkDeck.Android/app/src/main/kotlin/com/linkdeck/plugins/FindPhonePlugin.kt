@@ -1,0 +1,164 @@
+package com.linkdeck.plugins
+
+import android.content.Context
+import android.hardware.camera2.CameraManager
+import android.media.AudioAttributes
+import android.media.AudioManager
+import android.media.Ringtone
+import android.media.RingtoneManager
+import android.os.Build
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import com.linkdeck.protocol.ConnectionManager
+import com.linkdeck.protocol.DeviceConnection
+import com.linkdeck.protocol.Packet
+import com.linkdeck.protocol.PacketType
+import com.linkdeck.util.Logger
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.serialization.json.buildJsonObject
+
+/**
+ * Handles "Find My Phone": triggers alarm ringtone at maximum volume with vibration and flashlight.
+ */
+class FindPhonePlugin(
+    private val context: Context,
+    private val scope: CoroutineScope,
+    private val connectionManager: ConnectionManager
+) : Plugin {
+    override val name: String = "findphone"
+    override val packetTypePrefix: String = "linkdeck.findphone."
+
+    private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    private val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        val vm = context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+        vm?.defaultVibrator
+    } else {
+        @Suppress("DEPRECATION")
+        context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+    }
+    private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
+
+    private var ringtone: Ringtone? = null
+    private var flashJob: Job? = null
+    private var origVolume: Int = -1
+
+    private val _isRingingFlow = MutableStateFlow(false)
+    val isRingingFlow: StateFlow<Boolean> = _isRingingFlow.asStateFlow()
+
+    override suspend fun initialize() {
+        Logger.d("FindPhonePlugin", "Find Phone plugin initialized")
+    }
+
+    override suspend fun handlePacket(connection: DeviceConnection, packet: Packet) {
+        if (packet.type == PacketType.FIND_PHONE_RING) {
+            startRinging()
+        }
+    }
+
+    @Synchronized
+    fun startRinging() {
+        if (_isRingingFlow.value) return
+        _isRingingFlow.value = true
+        Logger.i("FindPhonePlugin", "Starting Find My Phone alarm!")
+
+        try {
+            // Set max alarm volume
+            origVolume = audioManager.getStreamVolume(AudioManager.STREAM_ALARM)
+            val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_ALARM)
+            audioManager.setStreamVolume(AudioManager.STREAM_ALARM, maxVol, 0)
+
+            // Play alarm ringtone
+            val alertUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+                ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+
+            ringtone = RingtoneManager.getRingtone(context, alertUri)?.apply {
+                audioAttributes = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ALARM)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    isLooping = true
+                }
+                play()
+            }
+
+            // Start vibration pattern
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val timings = longArrayOf(0, 500, 200, 500, 200, 500)
+                val amplitudes = intArrayOf(0, 255, 0, 255, 0, 255)
+                vibrator?.vibrate(VibrationEffect.createWaveform(timings, amplitudes, 0))
+            } else {
+                @Suppress("DEPRECATION")
+                vibrator?.vibrate(longArrayOf(0, 500, 200, 500), 0)
+            }
+
+            // Flash camera torch
+            startTorchFlash()
+        } catch (e: Exception) {
+            Logger.e("FindPhonePlugin", "Error starting find phone alarm: ${e.message}", e)
+        }
+    }
+
+    private fun startTorchFlash() {
+        flashJob?.cancel()
+        flashJob = scope.launch(Dispatchers.IO) {
+            try {
+                val cameraId = cameraManager?.cameraIdList?.firstOrNull() ?: return@launch
+                var torchOn = false
+                while (isActive && _isRingingFlow.value) {
+                    torchOn = !torchOn
+                    cameraManager?.setTorchMode(cameraId, torchOn)
+                    delay(400L)
+                }
+                cameraManager?.setTorchMode(cameraId, false)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    @Synchronized
+    fun stopRinging() {
+        if (!_isRingingFlow.value) return
+        _isRingingFlow.value = false
+        Logger.i("FindPhonePlugin", "Stopping Find My Phone alarm")
+
+        try {
+            ringtone?.stop()
+            ringtone = null
+
+            vibrator?.cancel()
+            flashJob?.cancel()
+            flashJob = null
+
+            try {
+                val cameraId = cameraManager?.cameraIdList?.firstOrNull()
+                if (cameraId != null) cameraManager?.setTorchMode(cameraId, false)
+            } catch (_: Exception) {
+            }
+
+            // Restore previous volume
+            if (origVolume >= 0) {
+                audioManager.setStreamVolume(AudioManager.STREAM_ALARM, origVolume, 0)
+                origVolume = -1
+            }
+
+            // Notify PC that ring has stopped
+            connectionManager.broadcast(Packet(type = PacketType.FIND_PHONE_STOP, body = buildJsonObject { }))
+        } catch (e: Exception) {
+            Logger.w("FindPhonePlugin", "Error stopping alarm: ${e.message}")
+        }
+    }
+
+    override suspend fun shutdown() {
+        stopRinging()
+    }
+}

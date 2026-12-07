@@ -1,0 +1,543 @@
+package com.linkdeck.ui.screens
+
+import android.net.Uri
+import android.widget.Toast
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.BugReport
+import androidx.compose.material.icons.filled.CameraAlt
+import androidx.compose.material.icons.filled.Computer
+import androidx.compose.material.icons.filled.ContentPaste
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DoNotDisturbOff
+import androidx.compose.material.icons.filled.DoNotDisturbOn
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Extension
+import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Keyboard
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.MicOff
+import androidx.compose.material.icons.filled.MonitorHeart
+import androidx.compose.material.icons.filled.Mouse
+import androidx.compose.material.icons.filled.MusicNote
+import androidx.compose.material.icons.filled.NetworkPing
+import androidx.compose.material.icons.filled.PowerSettingsNew
+import androidx.compose.material.icons.filled.PresentToAll
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material.icons.filled.UploadFile
+import androidx.compose.material.icons.filled.Wifi
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import com.linkdeck.plugins.MicPlugin
+import com.linkdeck.plugins.PingPlugin
+import com.linkdeck.plugins.WolPlugin
+import com.linkdeck.protocol.DiscoveredDevice
+import com.linkdeck.protocol.Packet
+import com.linkdeck.protocol.PairedDevice
+import com.linkdeck.service.LinkDeckService
+import com.linkdeck.ui.components.DeviceCard
+import com.linkdeck.util.NetworkUtil
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun DeviceListScreen(
+    service: LinkDeckService?,
+    onNavigateToPairing: (deviceId: String, deviceName: String, code: String) -> Unit,
+    onNavigateToMedia: (deviceId: String) -> Unit,
+    onNavigateToTouchpad: (deviceId: String) -> Unit,
+    onNavigateToKeyboard: (deviceId: String) -> Unit,
+    onNavigateToPresentation: (deviceId: String) -> Unit,
+    onNavigateToPower: (deviceId: String) -> Unit,
+    onNavigateToClipboard: (deviceId: String) -> Unit,
+    onNavigateToFiles: (deviceId: String) -> Unit,
+    onNavigateToFileBrowser: (deviceId: String) -> Unit,
+    onNavigateToCommands: (deviceId: String) -> Unit,
+    onNavigateToStatus: (deviceId: String) -> Unit,
+    onNavigateToScreenshot: (deviceId: String) -> Unit,
+    onNavigateToScreenShare: (deviceId: String) -> Unit,
+    onNavigateToPluginSettings: (deviceId: String) -> Unit,
+    onNavigateToSettings: () -> Unit,
+    onNavigateToLogs: () -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    val isReady by service?.isReadyFlow?.collectAsState() ?: remember { mutableStateOf(false) }
+
+    var showManualIpDialog by remember { mutableStateOf(false) }
+    var manualIpInput by remember { mutableStateOf("") }
+
+    var showRenameDialog by remember { mutableStateOf<PairedDevice?>(null) }
+    var renameInput by remember { mutableStateOf("") }
+
+    var showUnpairConfirm by remember { mutableStateOf<PairedDevice?>(null) }
+    var showWolDialog by remember { mutableStateOf<PairedDevice?>(null) }
+    var wolMacInput by remember { mutableStateOf("") }
+
+    if (service == null || !isReady) {
+        Scaffold(
+            topBar = { TopAppBar(title = { Text("LinkDeck") }) }
+        ) { padding ->
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(padding),
+                verticalArrangement = Arrangement.Center,
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text("Starting LinkDeck service...", style = MaterialTheme.typography.titleMedium)
+            }
+        }
+        return
+    }
+
+    val pairedDevices by service.pairingManager.pairedDevices.collectAsState()
+    val discoveredDevices by service.discoveryManager.discoveredDevices.collectAsState()
+    val activeConnections by service.connectionManager.activeConnections.collectAsState()
+    val activeTargetId by service.activeTargetDeviceIdFlow.collectAsState()
+    val dndEnabled by service.preferences.dndModeFlow.collectAsState(initial = false)
+
+    val micPlugin = remember(service) { service.pluginManager.getPlugin("mic") as? MicPlugin }
+    val pingPlugin = remember(service) { service.pluginManager.getPlugin("ping") as? PingPlugin }
+    val wolPlugin = remember(service) { service.pluginManager.getPlugin("wol") as? WolPlugin }
+    val micMuted by micPlugin?.isMicMutedFlow?.collectAsState() ?: remember { mutableStateOf(false) }
+
+    LaunchedEffect(pingPlugin) {
+        pingPlugin?.pingResultFlow?.collectLatest { res ->
+            Toast.makeText(context, "Ping reply: ${res.roundTripTimeMs} ms", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    val selectedDeviceId = activeTargetId ?: activeConnections.keys.firstOrNull()
+    val selectedPaired = pairedDevices.firstOrNull { it.deviceId == selectedDeviceId }
+    val isSelectedOnline = selectedDeviceId != null && activeConnections.containsKey(selectedDeviceId)
+
+    val unpairedDiscovered = discoveredDevices.values.filter { disc ->
+        pairedDevices.none { it.deviceId == disc.deviceId }
+    }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("LinkDeck") },
+                actions = {
+                    IconButton(onClick = {
+                        scope.launch { service.preferences.setDndMode(!dndEnabled) }
+                    }) {
+                        Icon(
+                            imageVector = if (dndEnabled) Icons.Default.DoNotDisturbOn else Icons.Default.DoNotDisturbOff,
+                            contentDescription = "Do Not Disturb",
+                            tint = if (dndEnabled) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                    IconButton(onClick = onNavigateToLogs) {
+                        Icon(Icons.Default.BugReport, contentDescription = "Logs")
+                    }
+                    IconButton(onClick = onNavigateToSettings) {
+                        Icon(Icons.Default.Settings, contentDescription = "Settings")
+                    }
+                }
+            )
+        },
+        floatingActionButton = {
+            FloatingActionButton(onClick = { showManualIpDialog = true }) {
+                Icon(Icons.Default.Add, contentDescription = "Connect by IP")
+            }
+        }
+    ) { padding ->
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            item {
+                val localIp = remember { NetworkUtil.getLocalIpAddress() }
+                val ssid = remember { NetworkUtil.getWifiSsid(context) }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(Icons.Default.Wifi, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = "$ssid • IP: $localIp",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            if (pairedDevices.isNotEmpty()) {
+                item {
+                    Text(
+                        "Paired Devices",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+
+                items(pairedDevices, key = { it.deviceId }) { dev ->
+                    val conn = activeConnections[dev.deviceId]
+                    val online = conn != null
+                    val disc = discoveredDevices[dev.deviceId]
+                    val addressText = when {
+                        online -> "${conn?.socket?.inetAddress?.hostAddress ?: "LAN"} • Connected"
+                        disc != null -> "${disc.host}:${disc.port} • Discovered"
+                        else -> "Offline"
+                    }
+                    val isSelected = selectedDeviceId == dev.deviceId
+
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = CardDefaults.cardColors(
+                            containerColor = if (isSelected) {
+                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                            } else {
+                                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)
+                            }
+                        )
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            DeviceCard(
+                                name = dev.deviceName,
+                                address = addressText,
+                                isConnected = online,
+                                deviceType = "desktop",
+                                onClick = {
+                                    service.activeTargetDeviceId = dev.deviceId
+                                    if (!online && disc != null) {
+                                        service.connectionManager.connectToDevice(
+                                            disc.host, disc.port, dev.certFingerprint
+                                        )
+                                        Toast.makeText(context, "Connecting to ${dev.deviceName}...", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            )
+
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                if (online) {
+                                    OutlinedButton(
+                                        onClick = { pingPlugin?.sendPing(dev.deviceId) },
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                    ) {
+                                        Icon(Icons.Default.NetworkPing, null, Modifier.size(16.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Ping")
+                                    }
+                                } else {
+                                    OutlinedButton(
+                                        onClick = {
+                                            wolMacInput = dev.macAddress ?: ""
+                                            showWolDialog = dev
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                    ) {
+                                        Icon(Icons.Default.PowerSettingsNew, null, Modifier.size(16.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Wake PC")
+                                    }
+                                }
+
+                                IconButton(onClick = { onNavigateToPluginSettings(dev.deviceId) }) {
+                                    Icon(Icons.Default.Extension, contentDescription = "Plugins")
+                                }
+                                IconButton(onClick = {
+                                    renameInput = dev.deviceName
+                                    showRenameDialog = dev
+                                }) {
+                                    Icon(Icons.Default.Edit, contentDescription = "Rename")
+                                }
+                                IconButton(onClick = { showUnpairConfirm = dev }) {
+                                    Icon(Icons.Default.Delete, contentDescription = "Unpair")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (isSelectedOnline && selectedDeviceId != null) {
+                item {
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                    Text(
+                        text = "Controls for ${selectedPaired?.deviceName ?: "PC"}",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+
+                item {
+                    val actions = listOf(
+                        FeatureAction("Media Control", Icons.Default.MusicNote) { onNavigateToMedia(selectedDeviceId) },
+                        FeatureAction("Touchpad", Icons.Default.Mouse) { onNavigateToTouchpad(selectedDeviceId) },
+                        FeatureAction("Keyboard", Icons.Default.Keyboard) { onNavigateToKeyboard(selectedDeviceId) },
+                        FeatureAction("Presentation", Icons.Default.PresentToAll) { onNavigateToPresentation(selectedDeviceId) },
+                        FeatureAction("Power", Icons.Default.PowerSettingsNew) { onNavigateToPower(selectedDeviceId) },
+                        FeatureAction("Clipboard", Icons.Default.ContentPaste) { onNavigateToClipboard(selectedDeviceId) },
+                        FeatureAction("Send Files", Icons.Default.UploadFile) { onNavigateToFiles(selectedDeviceId) },
+                        FeatureAction("Browse PC", Icons.Default.FolderOpen) { onNavigateToFileBrowser(selectedDeviceId) },
+                        FeatureAction("Commands", Icons.Default.Terminal) { onNavigateToCommands(selectedDeviceId) },
+                        FeatureAction("PC Status", Icons.Default.MonitorHeart) { onNavigateToStatus(selectedDeviceId) },
+                        FeatureAction("Screenshot", Icons.Default.CameraAlt) { onNavigateToScreenshot(selectedDeviceId) },
+                        FeatureAction("Screen Share", Icons.Default.PresentToAll) { onNavigateToScreenShare(selectedDeviceId) },
+                        FeatureAction(
+                            if (micMuted) "Unmute PC Mic" else "Mute PC Mic",
+                            if (micMuted) Icons.Default.MicOff else Icons.Default.Mic
+                        ) { micPlugin?.togglePcMic(selectedDeviceId) }
+                    )
+
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        actions.chunked(2).forEach { pair ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                pair.forEach { item ->
+                                    FeatureGridTile(
+                                        title = item.title,
+                                        icon = item.icon,
+                                        onClick = item.onClick,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            item {
+                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                Text(
+                    "Discovered Nearby",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+
+            if (unpairedDiscovered.isEmpty()) {
+                item {
+                    Text(
+                        "No unpaired devices found on Wi-Fi yet. Tap + to connect by IP.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            } else {
+                items(unpairedDiscovered, key = { it.deviceId }) { disc ->
+                    DeviceCard(
+                        name = disc.deviceName,
+                        address = "${disc.host}:${disc.port}",
+                        isConnected = false,
+                        deviceType = disc.deviceType,
+                        onClick = {
+                            service.connectionManager.initiatePairing(disc.host, disc.port)
+                            Toast.makeText(context, "Requesting pairing with ${disc.deviceName}...", Toast.LENGTH_SHORT).show()
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    if (showManualIpDialog) {
+        AlertDialog(
+            onDismissRequest = { showManualIpDialog = false },
+            title = { Text("Connect by IP Address") },
+            text = {
+                Column {
+                    Text("Enter the local Wi-Fi IP address shown in LinkDeck on your PC:")
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = manualIpInput,
+                        onValueChange = { manualIpInput = it },
+                        label = { Text("e.g. 192.168.1.42") },
+                        singleLine = true
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val host = manualIpInput.trim()
+                    if (host.isNotEmpty()) {
+                        service.discoveryManager.addManualDevice(host, Packet.TCP_PORT)
+                        service.connectionManager.initiatePairing(host, Packet.TCP_PORT)
+                        showManualIpDialog = false
+                        manualIpInput = ""
+                    }
+                }) { Text("Connect & Pair") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showManualIpDialog = false }) { Text("Cancel") }
+            }
+        )
+    }
+
+    showRenameDialog?.let { dev ->
+        AlertDialog(
+            onDismissRequest = { showRenameDialog = null },
+            title = { Text("Rename Device") },
+            text = {
+                OutlinedTextField(
+                    value = renameInput,
+                    onValueChange = { renameInput = it },
+                    label = { Text("Device Name") },
+                    singleLine = true
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    service.pairingManager.renameDevice(dev.deviceId, renameInput)
+                    showRenameDialog = null
+                }) { Text("Save") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRenameDialog = null }) { Text("Cancel") }
+            }
+        )
+    }
+
+    showUnpairConfirm?.let { dev ->
+        AlertDialog(
+            onDismissRequest = { showUnpairConfirm = null },
+            title = { Text("Unpair ${dev.deviceName}?") },
+            text = { Text("This device will no longer be trusted until you pair again.") },
+            confirmButton = {
+                Button(onClick = {
+                    service.connectionManager.unpairDevice(dev.deviceId)
+                    showUnpairConfirm = null
+                }) { Text("Unpair") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showUnpairConfirm = null }) { Text("Cancel") }
+            }
+        )
+    }
+
+    showWolDialog?.let { dev ->
+        AlertDialog(
+            onDismissRequest = { showWolDialog = null },
+            title = { Text("Wake-on-LAN (${dev.deviceName})") },
+            text = {
+                Column {
+                    Text("Enter PC MAC address (e.g. AA:BB:CC:DD:EE:FF):")
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = wolMacInput,
+                        onValueChange = { wolMacInput = it },
+                        label = { Text("MAC Address") },
+                        singleLine = true
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val mac = wolMacInput.trim()
+                    if (mac.isNotEmpty()) {
+                        scope.launch {
+                            service.pairingManager.confirmPairing(
+                                deviceId = dev.deviceId,
+                                deviceName = dev.deviceName,
+                                remoteFingerprint = dev.certFingerprint,
+                                macAddress = mac,
+                                supportedPlugins = dev.enabledPlugins
+                            )
+                            wolPlugin?.sendWakeOnLan(mac)
+                            Toast.makeText(context, "WoL packet sent to $mac", Toast.LENGTH_SHORT).show()
+                        }
+                        showWolDialog = null
+                    }
+                }) { Text("Send Magic Packet") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showWolDialog = null }) { Text("Cancel") }
+            }
+        )
+    }
+}
+
+private data class FeatureAction(
+    val title: String,
+    val icon: ImageVector,
+    val onClick: () -> Unit
+)
+
+@Composable
+private fun FeatureGridTile(
+    title: String,
+    icon: ImageVector,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Card(
+        modifier = modifier.clickable(onClick = onClick),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(icon, contentDescription = title, tint = MaterialTheme.colorScheme.onSecondaryContainer)
+            Spacer(Modifier.width(10.dp))
+            Text(
+                text = title,
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSecondaryContainer
+            )
+        }
+    }
+}
