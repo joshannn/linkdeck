@@ -1,43 +1,94 @@
 # LinkDeck
 
-LinkDeck connects an Android phone and a Windows PC over a local network. It provides media and volume controls, touchpad and keyboard input, presentation controls, clipboard sharing, file transfers, PC commands and status, screenshots, microphone controls, and phone notifications/media features.
+LinkDeck is a local network companion app for controlling and sharing features between an Android phone and a Windows PC. The repository contains an Android client and a Windows tray application backed by a shared packet protocol.
 
-This GitHub repository contains the installable builds and release documentation. The application source code is maintained separately and is not included here.
+## Project layout
 
-## Downloads
+- `LinkDeck.Android/` — Android application (Kotlin, Jetpack Compose, Android Gradle Plugin).
+- `LinkDeck.PC/LinkDeck.App/` — Windows tray application.
+- `LinkDeck.PC/LinkDeck.Core/` — Windows protocol, pairing, and feature plug-ins.
+- `LinkDeck.PC/LinkDeck.Tests/` — .NET protocol unit tests.
+- `_kdeconnect_reference/` — extracted KDE Connect source used as a behavior reference; it is not part of either LinkDeck build.
+- `docs/SESSION_WORK_2026-12-07.md` — detailed record of the latest fixes and device checks.
 
-- [Android APK — v1.0.0](releases/LinkDeck-Android-v1.0.0.apk)
-- [Windows setup installer — v1.0.0](releases/LinkDeck-Setup-1.0.0.exe)
+## Feature areas
 
-The Android package is built from the debug variant (`com.linkdeck.debug`), but is named with the app version for easier identification. The Windows setup installs the self-contained x64 app per-user. It adds a Start Menu shortcut, offers an optional desktop shortcut, and registers an uninstaller.
+The clients include pairing and device discovery, media controls and metadata, volume controls, touchpad/input and keyboard, presentation controls, clipboard, file browsing/transfers, PC commands and status, screenshots, two-way screen mirroring with optional remote touch/text input, microphone controls, phone notifications/media, and power actions. Feature availability depends on pairing, platform permissions, host configuration, and the connected device/application.
 
-## Install
+### Screen mirroring
 
-### Android
+Open **Screen Share** for a paired PC. The phone can request the PC's primary display or share its own display to the Windows viewer. The host must approve each request. Frames use a separate mutually authenticated TLS stream on TCP ports `17251–17260`; add these ports to the LinkDeck Windows Firewall rule if the connection is blocked.
 
-Copy the APK to the phone and open it, or install with Android Debug Bridge:
+Screen mirroring is not a virtual extended desktop. Android asks for screen-capture consent for each phone-sharing session. Touch control is opt-in on both devices; controlling Android also requires enabling LinkDeck under Android Accessibility settings. Sending text into Android apps requires selecting LinkDeck Remote Keyboard in Android keyboard settings and focusing a text field on the phone.
+
+## Requirements
+
+- Windows 10/11 x64 for the packaged PC installer.
+- Android 8.0/API 26 or newer (configured target SDK 35).
+- Both devices on a mutually reachable local network. LinkDeck uses TCP/UDP port `17160`; Windows Firewall may need an inbound rule.
+- Android SDK/JDK 17 and Gradle wrapper for Android development; .NET 8 SDK for PC development.
+
+## Build
+
+### Android debug APK
+
+From PowerShell:
 
 ```powershell
-adb install -r releases\LinkDeck-Android-v1.0.0.apk
+cd LinkDeck.Android
+.\gradlew.bat assembleDebug
 ```
 
-Android may ask you to allow installation from the app used to open the APK. Grant LinkDeck the platform permissions needed for the features you use.
+APK output:
+`releases/LinkDeck-Android-1.1.0.apk`
 
-### Windows
+Gradle writes `app-debug.apk`; copy the built artifact to the versioned filename above when preparing it for distribution. This APK is signed with the debug key and uses the `com.linkdeck.debug` application ID.
 
-Run `releases\LinkDeck-Setup-1.0.0.exe` and follow the setup wizard. LinkDeck runs in the system tray after launch. Windows Firewall may need an inbound rule for TCP/UDP port `17160`; the app provides a firewall setup action that may require administrator privileges. The installer does not change firewall settings automatically.
+Install on a connected device:
 
-## Pair and connect
+```powershell
+adb install -r ..\releases\LinkDeck-Android-1.1.0.apk
+```
 
-1. Put both devices on the same reachable local network.
-2. Start LinkDeck on Windows and Android.
-3. Pair the devices using the confirmation/code shown in the apps.
-4. Grant Android permissions for the features you intend to use.
-5. Configure the PC shared folders in LinkDeck settings before browsing files from the phone. The phone can browse within configured shared folders and their accessible descendants.
+The debug application ID has the `.debug` suffix (`com.linkdeck.debug`).
 
-Windows settings and paired-device data are stored under `%APPDATA%\LinkDeck`. Review shared-folder selections carefully; their contents are made available to paired devices. Android can restrict clipboard access while LinkDeck is backgrounded, so reopening the app may be needed to sync a clipboard change made in the background.
+### Windows installer
 
-## Validation
+From the repository root:
 
-Build and hardware-test details, including known platform limitations and features not yet exercised end-to-end, are recorded in [the latest session work log](docs/SESSION_WORK_2026-12-07.md). A successful install or protocol unit test does not by itself verify every feature on every device.
+```powershell
+powershell -ExecutionPolicy Bypass -File installer\build-installer.ps1
+```
 
+This publishes a self-contained Windows x64 app and packages it as a per-user setup program. Inno Setup 7 is required to compile the installer.
+
+Installer output: `releases/LinkDeck-Setup-1.1.0.exe`
+
+The installer adds a Start Menu shortcut, offers an optional desktop shortcut, and registers an uninstaller. It does not add Windows Firewall rules automatically; configure TCP ports `17160–17260` and UDP port `17160` in LinkDeck settings if needed.
+
+### Protocol unit tests
+
+```powershell
+dotnet test LinkDeck.PC\LinkDeck.Tests\LinkDeck.Tests.csproj -c Release
+```
+
+## First connection
+
+1. Start LinkDeck on Windows; it runs from the system tray.
+2. Allow LinkDeck through Windows Firewall for the trusted local network (TCP/UDP `17160`). The app has a Firewall settings action; adding firewall rules may require administrator privileges.
+3. Start LinkDeck on Android and keep both devices on the same reachable LAN.
+4. Pair the discovered devices using the displayed pairing confirmation/code on both sides.
+5. Grant Android permissions only for features you intend to use. Notification access, media-session access, battery optimization exemption, clipboard access, and call/SMS permissions are platform- and feature-dependent.
+6. Configure PC shared folders in LinkDeck settings before browsing files from Android. Browsing is limited to those explicitly shared roots and their accessible descendants.
+
+## Configuration and data
+
+Windows settings/device data are stored under `%APPDATA%\LinkDeck`. Shared folders are the roots configured there. Avoid adding broad or sensitive locations unless you intend to expose their contents to paired devices. Android background behavior is subject to Android's clipboard, battery, and foreground-service restrictions; reopening the app can be necessary for clipboard catch-up.
+
+## Security and testing notes
+
+The protocol code includes device discovery, TLS/certificates, pairing, subnet checks, and reconnect handling. Use pairing only on networks you trust and review the configured shared folders. Unit tests cover protocol behavior; they do not establish that every operating-system integration works on every machine. Consult `docs/SESSION_WORK_2026-12-07.md` for the latest hardware validation and outstanding checks.
+
+## Contributing
+
+Keep Android and Windows packet behavior aligned when changing a feature. Add/update protocol tests for packet or serialization changes, then validate the affected feature on both endpoints when hardware is available.
