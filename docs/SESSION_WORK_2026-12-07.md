@@ -77,7 +77,7 @@ Clipboard checks used synthetic strings. The prior clipboard content was not rec
 
 ## Artifacts
 
-- Android APK: `releases/LinkDeck-Android-debug.apk`
+- Android APK: `releases/LinkDeck-Android-v1.0.0.apk`
 - Windows executable: `releases/LinkDeck-Windows-x64.exe`
 - The Windows output is a runnable executable; no separate MSI or setup installer was generated.
 

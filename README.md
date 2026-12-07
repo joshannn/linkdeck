@@ -6,10 +6,10 @@ This GitHub repository contains the installable builds and release documentation
 
 ## Downloads
 
-- [Android debug APK](releases/LinkDeck-Android-debug.apk)
+- [Android APK — v1.0.0](releases/LinkDeck-Android-v1.0.0.apk)
 - [Windows x64 application](releases/LinkDeck-Windows-x64.exe)
 
-The Android package is a debug build (`com.linkdeck.debug`). The Windows build is a self-contained, single-file executable. It can be run directly; this repository does not currently include an MSI or setup wizard.
+The Android package is built from the debug variant (`com.linkdeck.debug`), but is named with the app version for easier identification. The Windows build is a self-contained, single-file executable. It can be run directly; this repository does not currently include an MSI or setup wizard.
 
 ## Install
 
@@ -18,7 +18,7 @@ The Android package is a debug build (`com.linkdeck.debug`). The Windows build i
 Copy the APK to the phone and open it, or install with Android Debug Bridge:
 
 ```powershell
-adb install -r releases\LinkDeck-Android-debug.apk
+adb install -r releases\LinkDeck-Android-v1.0.0.apk
 ```
 
 Android may ask you to allow installation from the app used to open the APK. Grant LinkDeck the platform permissions needed for the features you use.
