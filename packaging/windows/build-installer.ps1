@@ -6,7 +6,7 @@ $publishDir = Join-Path $PSScriptRoot 'publish'
 $buildOutputRoot = Join-Path $env:TEMP 'LinkDeckInstallerBuildOutput'
 $scriptPath = Join-Path $PSScriptRoot 'LinkDeck.iss'
 $outputDir = Join-Path $repoRoot 'distribution\releases'
-$appVersion = '1.1.0'
+$appVersion = '1.1.1'
 
 $dotnet = $null
 $localSdkCandidate = Join-Path $env:LOCALAPPDATA 'Microsoft\dotnet\dotnet.exe'

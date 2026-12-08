@@ -201,6 +201,14 @@ class VolumePlugin(
         connectionManager.send(deviceId, Packet(type = PacketType.VOLUME_REQUEST))
     }
 
+    fun setOutputDevice(deviceId: String, outputId: String) {
+        val body = buildJsonObject {
+            put("target", "output")
+            put("id", outputId)
+        }
+        connectionManager.send(deviceId, Packet(type = PacketType.VOLUME_SET, body = body))
+    }
+
     override suspend fun shutdown() {
         _pcVolumeState.value = PcVolumeState()
     }

@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -62,16 +63,7 @@ namespace LinkDeck.Core.Plugins
 
         private void SendPcVolumeState(DeviceConnection connection)
         {
-            var state = _audioManager.GetCurrentState();
-            var body = JsonSerializer.SerializeToElement(new
-            {
-                master = new { level = state.MasterLevel, muted = state.MasterMuted },
-                apps = state.AppSessions,
-                outputs = state.OutputDevices,
-                micMuted = state.MicMuted
-            });
-
-            connection.Send(new Packet { Type = PacketTypes.VolumeState, Body = body });
+            connection.Send(CreatePcVolumeStatePacket());
         }
 
         private void OnPcVolumeChanged()
@@ -83,16 +75,33 @@ namespace LinkDeck.Core.Plugins
 
         private void BroadcastPcVolumeState()
         {
+            _connectionManager.Broadcast(CreatePcVolumeStatePacket());
+        }
+
+        private Packet CreatePcVolumeStatePacket()
+        {
             var state = _audioManager.GetCurrentState();
             var body = JsonSerializer.SerializeToElement(new
             {
                 master = new { level = state.MasterLevel, muted = state.MasterMuted },
-                apps = state.AppSessions,
-                outputs = state.OutputDevices,
+                // Keep collection property names aligned with the Android wire contract.
+                apps = state.AppSessions.Select(app => new
+                {
+                    name = app.Name,
+                    pid = app.Pid,
+                    level = app.Level,
+                    muted = app.Muted
+                }),
+                outputs = state.OutputDevices.Select(device => new
+                {
+                    id = device.Id,
+                    name = device.Name,
+                    isDefault = device.IsDefault
+                }),
                 micMuted = state.MicMuted
             });
 
-            _connectionManager.Broadcast(new Packet { Type = PacketTypes.VolumeState, Body = body });
+            return new Packet { Type = PacketTypes.VolumeState, Body = body };
         }
 
         private void HandleVolumeSet(Packet packet)

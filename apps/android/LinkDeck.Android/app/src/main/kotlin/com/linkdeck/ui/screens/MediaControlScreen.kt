@@ -403,27 +403,15 @@ fun MediaControlScreen(
                         }
                     )
 
-                    if (volumeState.outputDevices.isNotEmpty()) {
-                        HorizontalDivider(Modifier.padding(vertical = 8.dp))
-                        Text("Output Device", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-                        Spacer(Modifier.height(4.dp))
+                    HorizontalDivider(Modifier.padding(vertical = 8.dp))
+                    Text("Output Device", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.height(4.dp))
+                    if (volumeState.outputDevices.isEmpty()) {
+                        Text("No active output devices found", style = MaterialTheme.typography.bodySmall)
+                    } else {
                         volumeState.outputDevices.forEach { out ->
                             TextButton(
-                                onClick = {
-                                    volumePlugin?.let {
-                                        val body = kotlinx.serialization.json.buildJsonObject {
-                                            put("target", kotlinx.serialization.json.JsonPrimitive("output"))
-                                            put("id", kotlinx.serialization.json.JsonPrimitive(out.id))
-                                        }
-                                        service?.connectionManager?.send(
-                                            deviceId,
-                                            com.linkdeck.protocol.Packet(
-                                                type = com.linkdeck.protocol.PacketType.VOLUME_SET,
-                                                body = body
-                                            )
-                                        )
-                                    }
-                                }
+                                onClick = { volumePlugin?.setOutputDevice(deviceId, out.id) }
                             ) {
                                 Text(if (out.isDefault) "● ${out.name}" else out.name)
                             }

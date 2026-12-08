@@ -35,8 +35,8 @@ Windows host (C# / .NET / WinForms)
 
 ### Install the packaged applications
 
-1. Download and run [LinkDeck for Windows](https://github.com/joshannn/linkdeck-private/releases/latest/download/LinkDeck-Setup-1.1.0.exe).
-2. Download and install [LinkDeck for Android](https://github.com/joshannn/linkdeck-private/releases/latest/download/LinkDeck-Android-1.1.0.apk). The APK is debug-signed and uses package ID `com.linkdeck.debug`.
+1. Download and run [LinkDeck for Windows](https://github.com/joshannn/linkdeck-private/releases/latest/download/LinkDeck-Setup-1.1.1.exe).
+2. Download and install [LinkDeck for Android](https://github.com/joshannn/linkdeck-private/releases/latest/download/LinkDeck-Android-1.1.1.apk). The APK is debug-signed and uses package ID `com.linkdeck.debug`.
 3. Allow LinkDeck through Windows Firewall for the trusted LAN. The LinkDeck rule covers TCP `17160–17260` and UDP `17160`.
 4. Start both apps, pair the devices using the confirmation shown on each, then select a feature from the Android device list.
 
@@ -59,7 +59,7 @@ From the repository root:
 powershell -ExecutionPolicy Bypass -File packaging\windows\build-installer.ps1
 ```
 
-The script publishes a self-contained Windows x64 app and writes `distribution/releases/LinkDeck-Setup-1.1.0.exe`.
+The script publishes a self-contained Windows x64 app and writes `distribution/releases/LinkDeck-Setup-1.1.1.exe`.
 
 ## Screen sharing
 

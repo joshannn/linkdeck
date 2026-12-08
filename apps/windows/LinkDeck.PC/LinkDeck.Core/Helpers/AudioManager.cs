@@ -211,12 +211,41 @@ namespace LinkDeck.Core.Helpers
             if (string.IsNullOrWhiteSpace(deviceId)) return false;
             try
             {
-                var client = new PolicyConfigClient();
-                var hr = ((IPolicyConfig)client).SetDefaultEndpoint(deviceId, ERole.eMultimedia);
-                ((IPolicyConfig)client).SetDefaultEndpoint(deviceId, ERole.eConsole);
+                var devices = _deviceEnumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active);
+                bool isActiveOutput = false;
+                foreach (var device in devices)
+                {
+                    using (device)
+                    {
+                        if (string.Equals(device.ID, deviceId, StringComparison.OrdinalIgnoreCase))
+                        {
+                            isActiveOutput = true;
+                            break;
+                        }
+                    }
+                }
+                if (!isActiveOutput)
+                {
+                    FileLogger.Warning("AudioManager", "Refused to select an output endpoint that is not active.");
+                    return false;
+                }
+
+                var policy = (IPolicyConfig)new PolicyConfigClient();
+                int multimediaHr = policy.SetDefaultEndpoint(deviceId, ERole.eMultimedia);
+                if (multimediaHr < 0)
+                {
+                    Marshal.ThrowExceptionForHR(multimediaHr);
+                }
+
+                int consoleHr = policy.SetDefaultEndpoint(deviceId, ERole.eConsole);
+                if (consoleHr < 0)
+                {
+                    FileLogger.Warning("AudioManager", $"Output switched for multimedia role, but console role returned 0x{consoleHr:X8}.");
+                }
+
                 VolumeChanged?.Invoke();
-                FileLogger.Info("AudioManager", $"Default output device switched to {deviceId} (hr={hr})");
-                return hr == 0;
+                FileLogger.Info("AudioManager", $"Default output device switched to {deviceId}.");
+                return true;
             }
             catch (Exception ex)
             {
@@ -233,17 +262,29 @@ namespace LinkDeck.Core.Helpers
         [Guid("F8679F50-850A-41CF-9C72-430F290290C8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
         private interface IPolicyConfig
         {
+            [PreserveSig]
             int GetMixFormat(string pszDeviceName, IntPtr ppFormat);
+            [PreserveSig]
             int GetDeviceFormat(string pszDeviceName, bool bDefault, IntPtr ppFormat);
+            [PreserveSig]
             int ResetDeviceFormat(string pszDeviceName);
+            [PreserveSig]
             int SetDeviceFormat(string pszDeviceName, IntPtr pEndpointFormat, IntPtr mixFormat);
+            [PreserveSig]
             int GetProcessingPeriod(string pszDeviceName, bool bDefault, IntPtr pmftDefaultPeriod, IntPtr pmftMinimumPeriod);
+            [PreserveSig]
             int SetProcessingPeriod(string pszDeviceName, IntPtr pmftPeriod);
+            [PreserveSig]
             int GetShareMode(string pszDeviceName, IntPtr pMode);
+            [PreserveSig]
             int SetShareMode(string pszDeviceName, IntPtr mode);
+            [PreserveSig]
             int GetPropertyValue(string pszDeviceName, bool bFxStore, IntPtr key, IntPtr pv);
+            [PreserveSig]
             int SetPropertyValue(string pszDeviceName, bool bFxStore, IntPtr key, IntPtr pv);
+            [PreserveSig]
             int SetDefaultEndpoint([MarshalAs(UnmanagedType.LPWStr)] string pszDeviceName, ERole role);
+            [PreserveSig]
             int SetEndpointVisibility([MarshalAs(UnmanagedType.LPWStr)] string pszDeviceName, bool bVisible);
         }
 
