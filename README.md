@@ -13,7 +13,7 @@ LinkDeck is a local network companion app for controlling and sharing features b
 
 ## Feature areas
 
-The clients include pairing and device discovery, media controls and metadata, volume controls, touchpad/input and keyboard, presentation controls, clipboard, file browsing/transfers, PC commands and status, screenshots, two-way screen mirroring with optional remote touch/text input, microphone controls, phone notifications/media, and power actions. Feature availability depends on pairing, platform permissions, host configuration, and the connected device/application.
+Version 1.1.1 fixes PC output-device discovery and switching in the Android volume mixer. The clients include pairing and device discovery, media controls and metadata, volume controls, touchpad/input and keyboard, presentation controls, clipboard, file browsing/transfers, PC commands and status, screenshots, two-way screen mirroring with optional remote touch/text input, microphone controls, phone notifications/media, and power actions. Feature availability depends on pairing, platform permissions, host configuration, and the connected device/application.
 
 ### Screen mirroring
 
@@ -40,14 +40,14 @@ cd LinkDeck.Android
 ```
 
 APK output:
-`releases/LinkDeck-Android-1.1.0.apk`
+`releases/LinkDeck-Android-1.1.1.apk`
 
 Gradle writes `app-debug.apk`; copy the built artifact to the versioned filename above when preparing it for distribution. This APK is signed with the debug key and uses the `com.linkdeck.debug` application ID.
 
 Install on a connected device:
 
 ```powershell
-adb install -r ..\releases\LinkDeck-Android-1.1.0.apk
+adb install -r ..\releases\LinkDeck-Android-1.1.1.apk
 ```
 
 The debug application ID has the `.debug` suffix (`com.linkdeck.debug`).
@@ -62,7 +62,7 @@ powershell -ExecutionPolicy Bypass -File installer\build-installer.ps1
 
 This publishes a self-contained Windows x64 app and packages it as a per-user setup program. Inno Setup 7 is required to compile the installer.
 
-Installer output: `releases/LinkDeck-Setup-1.1.0.exe`
+Installer output: `releases/LinkDeck-Setup-1.1.1.exe`
 
 The installer adds a Start Menu shortcut, offers an optional desktop shortcut, and registers an uninstaller. It does not add Windows Firewall rules automatically; configure TCP ports `17160–17260` and UDP port `17160` in LinkDeck settings if needed.
 
