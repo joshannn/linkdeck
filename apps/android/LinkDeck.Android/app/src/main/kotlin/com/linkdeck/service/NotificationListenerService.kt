@@ -96,7 +96,12 @@ class LinkDeckNotificationListenerService : NotificationListenerService() {
         // Skip our own persistent service and media playback notifications
         if (sbn.packageName == packageName) return
 
-        val service = LinkDeckService.instance ?: return
+        Logger.d("NotifListener", "Observed a non-LinkDeck notification")
+
+        val service = LinkDeckService.instance ?: run {
+            Logger.w("NotifListener", "Cannot mirror notification because LinkDeckService is not running")
+            return
+        }
 
         val notification = sbn.notification ?: return
         val extras = notification.extras ?: return
@@ -125,10 +130,23 @@ class LinkDeckNotificationListenerService : NotificationListenerService() {
             } catch (_: Exception) {
                 false
             }
-            if (isDnd) return@launch
+            if (isDnd) {
+                Logger.d("NotifListener", "Skipped notification mirror because Do Not Disturb is enabled")
+                return@launch
+            }
 
             val notifPlugin = service.pluginManager.getPlugin("notification") as? NotificationMirrorPlugin
-            notifPlugin?.mirrorNotification(notifId, appName, title, text, hasReply)
+            if (notifPlugin == null) {
+                Logger.w("NotifListener", "Cannot mirror notification because the notification plugin is unavailable")
+                return@launch
+            }
+            val connectedDevices = service.connectionManager.activeConnections.value.size
+            if (connectedDevices == 0) {
+                Logger.w("NotifListener", "Cannot mirror notification because no paired PC is connected")
+                return@launch
+            }
+            notifPlugin.mirrorNotification(notifId, appName, title, text, hasReply)
+            Logger.i("NotifListener", "Sent Android notification to $connectedDevices connected PC(s)")
         }
     }
 

@@ -32,6 +32,7 @@ namespace LinkDeck.App
         private readonly ConnectionManager _connectionManager;
         private readonly DiscoveryManager _discoveryManager;
         private readonly AudioManager _audioManager;
+        private readonly BrowserMediaBridge _browserMediaBridge;
         private readonly MediaSessionManager _mediaSessionManager;
         private readonly GlobalHotkeyManager _hotkeyManager;
         private readonly PluginManager _pluginManager;
@@ -92,7 +93,8 @@ namespace LinkDeck.App
 
             // 5. System helpers
             _audioManager = new AudioManager();
-            _mediaSessionManager = new MediaSessionManager();
+            _browserMediaBridge = new BrowserMediaBridge();
+            _mediaSessionManager = new MediaSessionManager(_browserMediaBridge);
             _hotkeyManager = new GlobalHotkeyManager();
 
             // 6. Instantiate all 16 feature plugins
@@ -214,6 +216,19 @@ namespace LinkDeck.App
             var mediaItem = new ToolStripMenuItem("Phone Media Controller...", null, (s, e) => ShowMediaFlyout());
             menu.Items.Add(mediaItem);
 
+            var phoneDataItem = new ToolStripMenuItem("Phone Call History & Messages...", null, (s, e) => ShowPhoneData());
+            menu.Items.Add(phoneDataItem);
+
+            var windowsNotificationsItem = new ToolStripMenuItem("Enable Windows notifications on Android...", null, async (s, e) =>
+            {
+                var result = await _notificationPlugin.RequestWindowsNotificationAccessAsync();
+                MessageBox.Show(result, "LinkDeck Windows notifications", MessageBoxButtons.OK,
+                    result.StartsWith("Windows notification access is enabled", StringComparison.Ordinal)
+                        ? MessageBoxIcon.Information
+                        : MessageBoxIcon.Warning);
+            });
+            menu.Items.Add(windowsNotificationsItem);
+
             var findPhoneItem = new ToolStripMenuItem("Find My Phone", null, (s, e) => FindMyPhone());
             menu.Items.Add(findPhoneItem);
 
@@ -228,6 +243,9 @@ namespace LinkDeck.App
 
             var muteMicItem = new ToolStripMenuItem("Toggle Microphone Mute", null, (s, e) => _micPlugin.ToggleMic());
             menu.Items.Add(muteMicItem);
+
+            var browserMediaItem = new ToolStripMenuItem("Browser Media Extension Setup...", null, (s, e) => ShowBrowserMediaSetup());
+            menu.Items.Add(browserMediaItem);
 
             menu.Items.Add(new ToolStripSeparator());
 
@@ -397,6 +415,14 @@ namespace LinkDeck.App
         {
             try
             {
+                try
+                {
+                    await _browserMediaBridge.StartAsync().ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    FileLogger.Warning("TrayApp", "Browser media bridge could not start; native PC media remains available.", ex);
+                }
                 await _mediaSessionManager.InitializeAsync().ConfigureAwait(false);
                 await _pluginManager.InitializeAllAsync().ConfigureAwait(false);
                 _connectionManager.Start();
@@ -473,6 +499,35 @@ namespace LinkDeck.App
             _mediaFlyout.BringToFront();
         }
 
+        private void ShowPhoneData()
+        {
+            var active = _connectionManager.GetActiveConnections().FirstOrDefault();
+            if (active.Value == null)
+            {
+                MessageBox.Show("No phone is currently connected.", "Phone Data", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            using var form = new PhoneDataForm(
+                _phonePlugin,
+                active.Key,
+                active.Value.RemoteDeviceName ?? "Phone");
+            form.ShowDialog();
+        }
+
+        private void ShowBrowserMediaSetup()
+        {
+            if (string.IsNullOrEmpty(_browserMediaBridge.SetupToken))
+            {
+                MessageBox.Show("The browser media bridge has not initialized yet. Try again in a moment.", "LinkDeck", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            string extensionFolder = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "browser-extension");
+            using var form = new BrowserMediaSetupForm(_browserMediaBridge.SetupToken, extensionFolder);
+            form.ShowDialog();
+        }
+
         private void FindMyPhone()
         {
             string? devId = _connectionManager.GetActiveConnections().Keys.FirstOrDefault();
@@ -545,6 +600,7 @@ namespace LinkDeck.App
 
             _hotkeyManager.Dispose();
             _mediaSessionManager.Dispose();
+            _browserMediaBridge.Dispose();
             _audioManager.Dispose();
 
             _ = _pluginManager.ShutdownAllAsync();

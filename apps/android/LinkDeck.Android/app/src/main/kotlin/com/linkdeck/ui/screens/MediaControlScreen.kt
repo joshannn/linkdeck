@@ -141,11 +141,29 @@ fun MediaControlScreen(
                         }
                         DropdownMenu(expanded = showPlayerMenu, onDismissRequest = { showPlayerMenu = false }) {
                             if (mediaState.players.isEmpty()) {
-                                DropdownMenuItem(text = { Text("No active players") }, onClick = { showPlayerMenu = false })
+                                DropdownMenuItem(text = { Text("No media sources") }, onClick = { showPlayerMenu = false })
                             } else {
                                 mediaState.players.forEach { player ->
                                     DropdownMenuItem(
-                                        text = { Text(if (player.isActive) "${player.name} (Active)" else player.name) },
+                                        text = {
+                                            Column {
+                                                Text(
+                                                    if (player.isActive) "${player.name} • Selected" else player.name,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                val track = listOf(player.title, player.artist)
+                                                    .filter { it.isNotBlank() }
+                                                    .joinToString(" — ")
+                                                    .ifBlank { "No track metadata" }
+                                                Text(
+                                                    "$track · ${if (player.isPlaying) "Playing" else "Paused"}",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        },
                                         onClick = {
                                             mediaPlugin?.selectPlayer(deviceId, player.id)
                                             showPlayerMenu = false
@@ -411,7 +429,7 @@ fun MediaControlScreen(
                     } else {
                         volumeState.outputDevices.forEach { out ->
                             TextButton(
-                                onClick = { volumePlugin?.setOutputDevice(deviceId, out.id) }
+                                onClick = { volumePlugin?.setOutputDevice(deviceId, out.deviceId) }
                             ) {
                                 Text(if (out.isDefault) "● ${out.name}" else out.name)
                             }

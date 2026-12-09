@@ -174,6 +174,7 @@ object PacketType {
     // Phone / Calls / SMS
     const val PHONE_CALL = "linkdeck.phone.call"
     const val PHONE_CALL_ACTION = "linkdeck.phone.callaction"
+    const val PHONE_CALL_LOG_LIST = "linkdeck.phone.calllog.list"
     const val PHONE_SMS_LIST = "linkdeck.phone.sms.list"
     const val PHONE_SMS_SEND = "linkdeck.phone.sms.send"
     const val PHONE_SMS_SENT = "linkdeck.phone.sms.sent"

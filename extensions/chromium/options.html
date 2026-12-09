@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>LinkDeck Browser Media Setup</title>
+    <style>
+      body { max-width: 620px; margin: 40px auto; padding: 0 20px; color: #20242a; font: 15px/1.5 system-ui, sans-serif; }
+      h1 { font-size: 24px; }
+      label { display: block; margin: 20px 0 6px; font-weight: 600; }
+      input { box-sizing: border-box; width: 100%; padding: 10px; font: inherit; }
+      button { margin-top: 14px; padding: 9px 16px; font: inherit; cursor: pointer; }
+      #status { min-height: 1.5em; color: #146c43; }
+      .note { color: #555d66; }
+    </style>
+  </head>
+  <body>
+    <h1>LinkDeck Browser Media</h1>
+    <p>Paste the one-device setup token shown in the LinkDeck Windows tray menu. The token stays in this browser profile's extension storage.</p>
+    <label for="token">Windows LinkDeck token</label>
+    <input id="token" type="password" autocomplete="off" spellcheck="false">
+    <button id="save">Connect this browser</button>
+    <p id="status" role="status"></p>
+    <p class="note">LinkDeck reads only media-session fields and audio/video playback state from open web tabs. It sends this snapshot to the Windows LinkDeck process over loopback.</p>
+    <script src="options.js"></script>
+  </body>
+</html>

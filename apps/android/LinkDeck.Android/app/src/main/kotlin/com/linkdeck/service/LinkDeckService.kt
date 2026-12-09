@@ -190,7 +190,7 @@ class LinkDeckService : Service() {
         val clipboardPlugin = ClipboardPlugin(this@LinkDeckService, preferences, connectionManager)
         val powerPlugin = PowerPlugin(connectionManager)
         val inputPlugin = InputPlugin(connectionManager)
-        val notifPlugin = NotificationMirrorPlugin(connectionManager)
+        val notifPlugin = NotificationMirrorPlugin(this@LinkDeckService, connectionManager)
         val filePlugin = FilePlugin(this@LinkDeckService, serviceScope, preferences, connectionManager, fileTransferManager)
         val statusPlugin = StatusPlugin(this@LinkDeckService, connectionManager)
         val commandPlugin = CommandPlugin(connectionManager)

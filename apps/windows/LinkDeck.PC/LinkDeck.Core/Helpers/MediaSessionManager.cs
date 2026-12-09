@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using Windows.Media;
 using Windows.Media.Control;
@@ -10,7 +11,17 @@ using LinkDeck.Core.Logging;
 
 namespace LinkDeck.Core.Helpers
 {
-    public record PlayerInfo(string Id, string Name, bool IsActive);
+    public record PlayerInfo(
+        string Id,
+        string Name,
+        bool IsActive,
+        string Title = "",
+        string Artist = "",
+        string Album = "",
+        long PositionMs = 0,
+        long DurationMs = 0,
+        bool IsPlaying = false,
+        bool AlbumArtAvailable = false);
 
     public record MediaStateSnapshot(
         string Title,
@@ -36,11 +47,26 @@ namespace LinkDeck.Core.Helpers
     {
         private GlobalSystemMediaTransportControlsSessionManager? _sessionManager;
         private GlobalSystemMediaTransportControlsSession? _currentSession;
+        private string? _currentBrowserSourceId;
         private string? _selectedPlayerId;
+        private bool _hasManualSelection;
+        private long _nextSourceNumber;
+        private readonly Dictionary<GlobalSystemMediaTransportControlsSession, string> _sourceIds = new(ReferenceEqualityComparer.Instance);
+        private readonly HashSet<GlobalSystemMediaTransportControlsSession> _subscribedSessions = new(ReferenceEqualityComparer.Instance);
+        private readonly BrowserMediaBridge? _browserMediaBridge;
         private byte[]? _cachedAlbumArtBytes;
         private readonly object _lock = new();
 
         public event Action<MediaStateSnapshot>? StateChanged;
+
+        public MediaSessionManager(BrowserMediaBridge? browserMediaBridge = null)
+        {
+            _browserMediaBridge = browserMediaBridge;
+            if (_browserMediaBridge is not null)
+                _browserMediaBridge.SourcesChanged += OnBrowserSourcesChanged;
+        }
+
+        private void OnBrowserSourcesChanged() => _ = NotifyStateAsync();
 
         public async Task InitializeAsync()
         {
@@ -65,19 +91,14 @@ namespace LinkDeck.Core.Helpers
         {
             lock (_lock)
             {
-                if (string.IsNullOrEmpty(_selectedPlayerId))
-                {
-                    UpdateCurrentSession();
-                }
+                if (_hasManualSelection) return;
             }
+            UpdateCurrentSession();
         }
 
         private void OnSessionsChanged(GlobalSystemMediaTransportControlsSessionManager sender, SessionsChangedEventArgs args)
         {
-            lock (_lock)
-            {
-                UpdateCurrentSession();
-            }
+            UpdateCurrentSession();
         }
 
         private void UpdateCurrentSession()
@@ -86,21 +107,56 @@ namespace LinkDeck.Core.Helpers
 
             try
             {
-                var sessions = _sessionManager.GetSessions();
+                var sessions = _sessionManager.GetSessions().ToList();
                 GlobalSystemMediaTransportControlsSession? target = null;
 
-                if (!string.IsNullOrEmpty(_selectedPlayerId))
+                lock (_lock)
                 {
-                    target = sessions.FirstOrDefault(s => s.SourceAppUserModelId == _selectedPlayerId);
-                }
+                    ReconcileNativeSessions(sessions);
+                    bool browserSelectionAvailable = false;
 
-                target ??= _sessionManager.GetCurrentSession() ?? sessions.FirstOrDefault();
+                    if (_hasManualSelection && !string.IsNullOrEmpty(_selectedPlayerId))
+                    {
+                        if (_selectedPlayerId.StartsWith("browser:", StringComparison.Ordinal))
+                        {
+                            browserSelectionAvailable = _browserMediaBridge?.GetSources().Any(source => source.Id == _selectedPlayerId) == true;
+                            if (browserSelectionAvailable)
+                            {
+                                _currentBrowserSourceId = _selectedPlayerId;
+                                target = null;
+                            }
+                            else
+                            {
+                                _hasManualSelection = false;
+                                _selectedPlayerId = null;
+                                _currentBrowserSourceId = null;
+                            }
+                        }
+                        else
+                        {
+                            target = sessions.FirstOrDefault(s => GetSourceId(s) == _selectedPlayerId);
+                            if (target == null)
+                            {
+                                _hasManualSelection = false;
+                                _selectedPlayerId = null;
+                            }
+                        }
+                    }
 
-                if (_currentSession != target)
-                {
-                    UnsubscribeFromSession(_currentSession);
-                    _currentSession = target;
-                    SubscribeToSession(_currentSession);
+                    if (!browserSelectionAvailable)
+                    {
+                        target ??= _sessionManager.GetCurrentSession();
+                        target ??= sessions.FirstOrDefault(IsSessionPlaying);
+                        target ??= sessions.FirstOrDefault(IsSessionPaused);
+                        target ??= sessions.FirstOrDefault();
+                        _currentBrowserSourceId = null;
+                    }
+
+                    if (!ReferenceEquals(_currentSession, target))
+                    {
+                        _currentSession = target;
+                        _cachedAlbumArtBytes = null;
+                    }
                 }
 
                 _ = NotifyStateAsync();
@@ -114,6 +170,11 @@ namespace LinkDeck.Core.Helpers
         private void SubscribeToSession(GlobalSystemMediaTransportControlsSession? session)
         {
             if (session == null) return;
+            lock (_lock)
+            {
+                GetSourceId(session);
+                if (!_subscribedSessions.Add(session)) return;
+            }
             try
             {
                 session.PlaybackInfoChanged += OnPlaybackInfoChanged;
@@ -138,6 +199,59 @@ namespace LinkDeck.Core.Helpers
             catch
             {
             }
+            lock (_lock)
+            {
+                _subscribedSessions.Remove(session);
+                if (_sourceIds.TryGetValue(session, out var sourceId))
+                {
+                    _sourceIds.Remove(session);
+                    if (_selectedPlayerId == sourceId)
+                    {
+                        _selectedPlayerId = null;
+                        _hasManualSelection = false;
+                    }
+                }
+            }
+        }
+
+        private void ReconcileNativeSessions(IReadOnlyCollection<GlobalSystemMediaTransportControlsSession> sessions)
+        {
+            var live = new HashSet<GlobalSystemMediaTransportControlsSession>(sessions, ReferenceEqualityComparer.Instance);
+            foreach (var removed in _subscribedSessions.Where(session => !live.Contains(session)).ToList())
+            {
+                UnsubscribeFromSession(removed);
+            }
+
+            foreach (var session in sessions)
+            {
+                GetSourceId(session);
+                SubscribeToSession(session);
+            }
+        }
+
+        private string GetSourceId(GlobalSystemMediaTransportControlsSession session)
+        {
+            lock (_lock)
+            {
+                if (!_sourceIds.TryGetValue(session, out var sourceId))
+                {
+                    sourceId = $"smtc:{Interlocked.Increment(ref _nextSourceNumber)}:{session.SourceAppUserModelId}";
+                    _sourceIds[session] = sourceId;
+                }
+                return sourceId;
+            }
+        }
+
+        private static bool IsSessionPlaying(GlobalSystemMediaTransportControlsSession session)
+        {
+            try { return session.GetPlaybackInfo()?.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing; }
+            catch { return false; }
+        }
+
+        private static bool IsSessionPaused(GlobalSystemMediaTransportControlsSession session)
+        {
+            try { return session.GetPlaybackInfo()?.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Paused; }
+            catch { return false; }
         }
 
         private void OnPlaybackInfoChanged(GlobalSystemMediaTransportControlsSession sender, PlaybackInfoChangedEventArgs args) => _ = NotifyStateAsync();
@@ -146,115 +260,144 @@ namespace LinkDeck.Core.Helpers
 
         public async Task<MediaStateSnapshot> GetCurrentStateAsync()
         {
-            var players = new List<PlayerInfo>();
-            string activeId = _selectedPlayerId ?? "";
+            var sessions = new List<GlobalSystemMediaTransportControlsSession>();
+            var browserSources = _browserMediaBridge?.GetSources() ?? Array.Empty<BrowserMediaSource>();
+            GlobalSystemMediaTransportControlsSession? selectedSession = null;
+            BrowserMediaSource? selectedBrowser = null;
+            string activeId = "";
+            try
+            {
+                if (_sessionManager != null) sessions = _sessionManager.GetSessions().ToList();
+                lock (_lock)
+                {
+                    ReconcileNativeSessions(sessions);
+                    if (_hasManualSelection && !string.IsNullOrEmpty(_selectedPlayerId))
+                    {
+                        if (_selectedPlayerId.StartsWith("browser:", StringComparison.Ordinal))
+                        {
+                            selectedBrowser = browserSources.FirstOrDefault(source => source.Id == _selectedPlayerId);
+                        }
+                        else
+                        {
+                            selectedSession = sessions.FirstOrDefault(session => GetSourceId(session) == _selectedPlayerId);
+                        }
 
-            if (_sessionManager != null)
+                        if (selectedSession is null && selectedBrowser is null)
+                        {
+                            _hasManualSelection = false;
+                            _selectedPlayerId = null;
+                        }
+                    }
+
+                    if (selectedSession is null && selectedBrowser is null)
+                    {
+                        selectedSession = _sessionManager?.GetCurrentSession();
+                        selectedSession ??= sessions.FirstOrDefault(IsSessionPlaying);
+                        selectedSession ??= sessions.FirstOrDefault(IsSessionPaused);
+                        selectedSession ??= sessions.FirstOrDefault();
+                        if (selectedSession is null)
+                            selectedBrowser = browserSources.FirstOrDefault(source => source.IsPlaying) ?? browserSources.FirstOrDefault();
+                    }
+
+                    _currentSession = selectedSession;
+                    if (_currentBrowserSourceId != selectedBrowser?.Id)
+                        _cachedAlbumArtBytes = null;
+                    _currentBrowserSourceId = selectedBrowser?.Id;
+                    if (selectedSession != null)
+                    {
+                        activeId = GetSourceId(selectedSession);
+                        if (!sessions.Contains(selectedSession)) sessions.Add(selectedSession);
+                    }
+                    else if (selectedBrowser is not null)
+                    {
+                        activeId = selectedBrowser.Id;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                FileLogger.Warning("MediaSessionManager", "Could not enumerate all native media sessions", ex);
+            }
+
+            var playerResults = await Task.WhenAll(sessions.Select(session => ReadPlayerInfoAsync(session, activeId)));
+            var players = playerResults.Where(player => player != null).Cast<PlayerInfo>().ToList();
+            players.AddRange(browserSources.Select(source => source.ToPlayerInfo(source.Id == activeId)));
+            var selectedInfo = players.FirstOrDefault(player => player.IsActive);
+
+            GlobalSystemMediaTransportControlsSessionPlaybackInfo? playback = null;
+            bool hasAlbumArt = selectedInfo?.AlbumArtAvailable ?? false;
+            if (selectedSession != null)
             {
                 try
                 {
-                    var sessions = _sessionManager.GetSessions();
-                    foreach (var s in sessions)
+                    playback = selectedSession.GetPlaybackInfo();
+                    var selectedProperties = await selectedSession.TryGetMediaPropertiesAsync();
+                    if (selectedProperties?.Thumbnail != null)
                     {
-                        var name = Path.GetFileNameWithoutExtension(s.SourceAppUserModelId);
-                        players.Add(new PlayerInfo(s.SourceAppUserModelId, name, s == _currentSession));
+                        await CacheAlbumArtAsync(selectedProperties.Thumbnail, activeId);
                     }
                 }
-                catch { }
-            }
-
-            if (_currentSession == null)
-            {
-                return new MediaStateSnapshot(
-                    Title: "No media playing",
-                    Artist: "",
-                    Album: "",
-                    AppName: "",
-                    PositionMs: 0,
-                    DurationMs: 0,
-                    IsPlaying: false,
-                    Shuffle: null,
-                    Repeat: null,
-                    PlaybackSpeed: 1.0,
-                    Players: players,
-                    ActivePlayerId: activeId,
-                    AlbumArtAvailable: false
-                );
-            }
-
-            string title = "";
-            string artist = "";
-            string album = "";
-            string appName = Path.GetFileNameWithoutExtension(_currentSession.SourceAppUserModelId);
-            bool hasAlbumArt = false;
-
-            try
-            {
-                var mediaProps = await _currentSession.TryGetMediaPropertiesAsync();
-                if (mediaProps != null)
+                catch (Exception ex)
                 {
-                    title = mediaProps.Title ?? "";
-                    artist = mediaProps.Artist ?? "";
-                    album = mediaProps.AlbumTitle ?? "";
-
-                    if (mediaProps.Thumbnail != null)
-                    {
-                        hasAlbumArt = true;
-                        _ = CacheAlbumArtAsync(mediaProps.Thumbnail);
-                    }
+                    FileLogger.Debug("MediaSessionManager", $"Selected session details unavailable: {ex.Message}");
                 }
             }
-            catch { }
-
-            long posMs = 0;
-            long durMs = 0;
-            try
-            {
-                var timeline = _currentSession.GetTimelineProperties();
-                if (timeline != null)
-                {
-                    posMs = (long)timeline.Position.TotalMilliseconds;
-                    durMs = (long)timeline.EndTime.TotalMilliseconds;
-                }
-            }
-            catch { }
-
-            bool isPlaying = false;
-            bool? shuffle = null;
-            string? repeat = null;
-            double? speed = 1.0;
-
-            try
-            {
-                var pb = _currentSession.GetPlaybackInfo();
-                if (pb != null)
-                {
-                    isPlaying = pb.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
-                    shuffle = pb.IsShuffleActive;
-                    repeat = pb.AutoRepeatMode?.ToString();
-                    speed = pb.PlaybackRate;
-                }
-            }
-            catch { }
 
             return new MediaStateSnapshot(
-                Title: title,
-                Artist: artist,
-                Album: album,
-                AppName: appName,
-                PositionMs: posMs,
-                DurationMs: durMs,
-                IsPlaying: isPlaying,
-                Shuffle: shuffle,
-                Repeat: repeat,
-                PlaybackSpeed: speed,
+                Title: selectedBrowser?.Title ?? selectedInfo?.Title ?? "No media playing",
+                Artist: selectedBrowser?.Artist ?? selectedInfo?.Artist ?? "",
+                Album: selectedBrowser?.Album ?? selectedInfo?.Album ?? "",
+                AppName: selectedBrowser?.Name ?? selectedInfo?.Name ?? "",
+                PositionMs: selectedBrowser?.PositionMs ?? selectedInfo?.PositionMs ?? 0,
+                DurationMs: selectedBrowser?.DurationMs ?? selectedInfo?.DurationMs ?? 0,
+                IsPlaying: selectedBrowser?.IsPlaying ?? selectedInfo?.IsPlaying ?? false,
+                Shuffle: playback?.IsShuffleActive,
+                Repeat: playback?.AutoRepeatMode?.ToString(),
+                PlaybackSpeed: playback?.PlaybackRate ?? 1.0,
                 Players: players,
-                ActivePlayerId: _currentSession.SourceAppUserModelId,
-                AlbumArtAvailable: hasAlbumArt
+                ActivePlayerId: activeId,
+                AlbumArtAvailable: selectedBrowser is null && hasAlbumArt
             );
         }
 
-        private async Task CacheAlbumArtAsync(IRandomAccessStreamReference thumbRef)
+        private async Task<PlayerInfo?> ReadPlayerInfoAsync(
+            GlobalSystemMediaTransportControlsSession session,
+            string activeId)
+        {
+            try
+            {
+                var playback = session.GetPlaybackInfo();
+                var status = playback?.PlaybackStatus ?? GlobalSystemMediaTransportControlsSessionPlaybackStatus.Closed;
+                if (status != GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing &&
+                    status != GlobalSystemMediaTransportControlsSessionPlaybackStatus.Paused)
+                {
+                    return null;
+                }
+
+                var properties = await session.TryGetMediaPropertiesAsync();
+                var timeline = session.GetTimelineProperties();
+                string sourceId = GetSourceId(session);
+                string name = Path.GetFileNameWithoutExtension(session.SourceAppUserModelId);
+                return new PlayerInfo(
+                    Id: sourceId,
+                    Name: string.IsNullOrWhiteSpace(name) ? "Windows media" : name,
+                    IsActive: sourceId == activeId,
+                    Title: properties?.Title ?? "",
+                    Artist: properties?.Artist ?? "",
+                    Album: properties?.AlbumTitle ?? "",
+                    PositionMs: timeline == null ? 0 : (long)timeline.Position.TotalMilliseconds,
+                    DurationMs: timeline == null ? 0 : (long)timeline.EndTime.TotalMilliseconds,
+                    IsPlaying: status == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing,
+                    AlbumArtAvailable: properties?.Thumbnail != null);
+            }
+            catch (Exception ex)
+            {
+                FileLogger.Debug("MediaSessionManager", $"Could not read one native media session: {ex.Message}");
+                return null;
+            }
+        }
+
+        private async Task CacheAlbumArtAsync(IRandomAccessStreamReference thumbRef, string sourceId)
         {
             try
             {
@@ -268,7 +411,10 @@ namespace LinkDeck.Core.Helpers
                 {
                     lock (_lock)
                     {
-                        _cachedAlbumArtBytes = bytes;
+                        if (_currentSession != null && GetSourceId(_currentSession) == sourceId)
+                        {
+                            _cachedAlbumArtBytes = bytes;
+                        }
                     }
                 }
             }
@@ -304,83 +450,108 @@ namespace LinkDeck.Core.Helpers
             lock (_lock)
             {
                 _selectedPlayerId = playerId;
-                UpdateCurrentSession();
+                _hasManualSelection = !string.IsNullOrWhiteSpace(playerId);
+                _cachedAlbumArtBytes = null;
+            }
+            UpdateCurrentSession();
+        }
+
+        private async Task<bool> ExecuteSelectedAsync(
+            string action,
+            object? value,
+            Func<GlobalSystemMediaTransportControlsSession, Task<bool>> nativeAction)
+        {
+            GlobalSystemMediaTransportControlsSession? nativeSession;
+            string? browserSourceId;
+            lock (_lock)
+            {
+                nativeSession = _currentSession;
+                browserSourceId = _hasManualSelection && _selectedPlayerId?.StartsWith("browser:", StringComparison.Ordinal) == true
+                    ? _selectedPlayerId
+                    : nativeSession is null ? _currentBrowserSourceId : null;
+            }
+
+            if (browserSourceId is not null)
+            {
+                if (action is not ("play" or "pause" or "toggle" or "stop" or "next" or "previous" or "seek" or "seekby"))
+                    return false;
+                return _browserMediaBridge is not null && await _browserMediaBridge.SendCommandAsync(browserSourceId, action, value).ConfigureAwait(false);
+            }
+            if (nativeSession is null) return false;
+
+            try { return await nativeAction(nativeSession).ConfigureAwait(false); }
+            catch (Exception ex)
+            {
+                FileLogger.Warning("MediaSessionManager", $"Native media action '{action}' failed.", ex);
+                return false;
             }
         }
 
-        public async Task<bool> PlayAsync() => _currentSession != null && await _currentSession.TryPlayAsync();
-        public async Task<bool> PauseAsync() => _currentSession != null && await _currentSession.TryPauseAsync();
-        public async Task<bool> TogglePlayPauseAsync() => _currentSession != null && await _currentSession.TryTogglePlayPauseAsync();
-        public async Task<bool> StopAsync() => _currentSession != null && await _currentSession.TryStopAsync();
-        public async Task<bool> NextAsync() => _currentSession != null && await _currentSession.TrySkipNextAsync();
-        public async Task<bool> PreviousAsync() => _currentSession != null && await _currentSession.TrySkipPreviousAsync();
+        public Task<bool> PlayAsync() => ExecuteSelectedAsync("play", null, async session => await session.TryPlayAsync());
+        public Task<bool> PauseAsync() => ExecuteSelectedAsync("pause", null, async session => await session.TryPauseAsync());
+        public Task<bool> TogglePlayPauseAsync() => ExecuteSelectedAsync("toggle", null, async session => await session.TryTogglePlayPauseAsync());
+        public Task<bool> StopAsync() => ExecuteSelectedAsync("stop", null, async session => await session.TryStopAsync());
+        public Task<bool> NextAsync() => ExecuteSelectedAsync("next", null, async session => await session.TrySkipNextAsync());
+        public Task<bool> PreviousAsync() => ExecuteSelectedAsync("previous", null, async session => await session.TrySkipPreviousAsync());
 
         public async Task<bool> SeekAsync(long positionMs)
         {
-            if (_currentSession == null) return false;
-            try
-            {
-                long ticks = positionMs * 10000L; // 1 ms = 10,000 ticks (100ns units)
-                return await _currentSession.TryChangePlaybackPositionAsync(ticks);
-            }
-            catch
-            {
-                return false;
-            }
+            var boundedPositionMs = Math.Max(0, positionMs);
+            return await ExecuteSelectedAsync(
+                "seek",
+                boundedPositionMs,
+                async session => await session.TryChangePlaybackPositionAsync(checked(boundedPositionMs * 10000L))).ConfigureAwait(false);
         }
 
         public async Task<bool> SeekByAsync(long deltaMs)
         {
-            if (_currentSession == null) return false;
-            try
-            {
-                var timeline = _currentSession.GetTimelineProperties();
-                if (timeline == null) return false;
+            return await ExecuteSelectedAsync("seekby", deltaMs, session => SeekNativeByAsync(session, deltaMs)).ConfigureAwait(false);
+        }
 
-                long requestedTicks = timeline.Position.Ticks + TimeSpan.FromMilliseconds(deltaMs).Ticks;
-                long minTicks = Math.Max(0, timeline.MinSeekTime.Ticks);
-                long maxTicks = timeline.MaxSeekTime > timeline.MinSeekTime
-                    ? timeline.MaxSeekTime.Ticks
-                    : timeline.EndTime.Ticks;
-                if (maxTicks > minTicks)
-                    requestedTicks = Math.Min(requestedTicks, maxTicks);
-                requestedTicks = Math.Max(requestedTicks, minTicks);
+        private static async Task<bool> SeekNativeByAsync(GlobalSystemMediaTransportControlsSession session, long deltaMs)
+        {
+            var timeline = session.GetTimelineProperties();
+            if (timeline == null) return false;
 
-                return await _currentSession.TryChangePlaybackPositionAsync(requestedTicks);
-            }
-            catch (Exception ex)
-            {
-                FileLogger.Debug("MediaSessionManager", $"Relative seek failed: {ex.Message}");
-                return false;
-            }
+            long requestedTicks = timeline.Position.Ticks + TimeSpan.FromMilliseconds(deltaMs).Ticks;
+            long minTicks = Math.Max(0, timeline.MinSeekTime.Ticks);
+            long maxTicks = timeline.MaxSeekTime > timeline.MinSeekTime
+                ? timeline.MaxSeekTime.Ticks
+                : timeline.EndTime.Ticks;
+            if (maxTicks > minTicks) requestedTicks = Math.Min(requestedTicks, maxTicks);
+            requestedTicks = Math.Max(requestedTicks, minTicks);
+            return await session.TryChangePlaybackPositionAsync(requestedTicks);
         }
 
         public async Task<bool> SetShuffleAsync(bool active)
         {
-            return _currentSession != null && await _currentSession.TryChangeShuffleActiveAsync(active);
+            return await ExecuteSelectedAsync("shuffle", active, async session => await session.TryChangeShuffleActiveAsync(active)).ConfigureAwait(false);
         }
 
         public async Task<bool> SetRepeatAsync(string mode)
         {
-            if (_currentSession == null) return false;
             if (Enum.TryParse<MediaPlaybackAutoRepeatMode>(mode, true, out var repeatMode))
             {
-                return await _currentSession.TryChangeAutoRepeatModeAsync(repeatMode);
+                return await ExecuteSelectedAsync("repeat", mode, async session => await session.TryChangeAutoRepeatModeAsync(repeatMode)).ConfigureAwait(false);
             }
             return false;
         }
 
         public async Task<bool> SetPlaybackSpeedAsync(double speed)
         {
-            return _currentSession != null && await _currentSession.TryChangePlaybackRateAsync(speed);
+            return await ExecuteSelectedAsync("speed", speed, async session => await session.TryChangePlaybackRateAsync(speed)).ConfigureAwait(false);
         }
 
         public void Dispose()
         {
             lock (_lock)
             {
-                UnsubscribeFromSession(_currentSession);
+                foreach (var session in _subscribedSessions.ToList()) UnsubscribeFromSession(session);
                 _currentSession = null;
+                _currentBrowserSourceId = null;
+                _sourceIds.Clear();
+                if (_browserMediaBridge is not null)
+                    _browserMediaBridge.SourcesChanged -= OnBrowserSourcesChanged;
                 if (_sessionManager != null)
                 {
                     try

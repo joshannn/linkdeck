@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>LinkDeck Browser Media</title>
+    <style>
+      body { width: 330px; margin: 0; padding: 12px; color: #20242a; font: 13px/1.4 system-ui, sans-serif; }
+      header { display: flex; justify-content: space-between; align-items: center; }
+      h1 { margin: 0; font-size: 15px; }
+      #status { color: #626a73; }
+      #tabs { display: grid; gap: 8px; margin-top: 12px; }
+      article { padding: 9px; border: 1px solid #d9dde2; border-radius: 8px; overflow: hidden; }
+      article strong, article span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      article span { color: #59616a; }
+      button { margin: 8px 6px 0 0; padding: 5px 9px; cursor: pointer; }
+      #setup { margin-top: 12px; }
+    </style>
+  </head>
+  <body>
+    <header><h1>LinkDeck Browser Media</h1><span id="status">Checking…</span></header>
+    <div id="tabs"></div>
+    <button id="setup">Token settings</button>
+    <script src="popup.js"></script>
+  </body>
+</html>

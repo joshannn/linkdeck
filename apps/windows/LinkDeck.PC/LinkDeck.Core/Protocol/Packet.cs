@@ -181,6 +181,7 @@ namespace LinkDeck.Core.Protocol
         // Phone / Calls / SMS
         public const string PhoneCall = "linkdeck.phone.call";
         public const string PhoneCallAction = "linkdeck.phone.callaction";
+        public const string PhoneCallLogList = "linkdeck.phone.calllog.list";
         public const string PhoneSmsList = "linkdeck.phone.sms.list";
         public const string PhoneSmsSend = "linkdeck.phone.sms.send";
         public const string PhoneSmsSent = "linkdeck.phone.sms.sent";

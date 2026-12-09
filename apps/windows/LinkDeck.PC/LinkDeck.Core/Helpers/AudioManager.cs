@@ -6,6 +6,7 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using LinkDeck.Core.Logging;
 using NAudio.CoreAudioApi;
+using NAudio.CoreAudioApi.Interfaces;
 
 namespace LinkDeck.Core.Helpers
 {
@@ -29,9 +30,28 @@ namespace LinkDeck.Core.Helpers
     /// </summary>
     public class AudioManager : IDisposable
     {
-        private readonly MMDeviceEnumerator _deviceEnumerator = new();
+        private const uint CoInitMultithreaded = 0x0;
+        private const int RpcEChangedMode = unchecked((int)0x80010106);
+
+        private readonly MMDeviceEnumerator _deviceEnumerator;
+        private readonly IMMNotificationClient _endpointNotificationClient;
 
         public event Action? VolumeChanged;
+
+        public AudioManager()
+        {
+            _deviceEnumerator = new MMDeviceEnumerator();
+            _endpointNotificationClient = new AudioEndpointNotificationClient(this);
+            try
+            {
+                _deviceEnumerator.RegisterEndpointNotificationCallback(_endpointNotificationClient);
+                FileLogger.Info("AudioManager", "Registered Windows audio endpoint notifications.");
+            }
+            catch (Exception ex)
+            {
+                FileLogger.Warning("AudioManager", "Could not register Windows audio endpoint notifications.", ex);
+            }
+        }
 
         public AudioStateSnapshot GetCurrentState()
         {
@@ -208,54 +228,173 @@ namespace LinkDeck.Core.Helpers
 
         public bool SetDefaultOutputDevice(string deviceId)
         {
-            if (string.IsNullOrWhiteSpace(deviceId)) return false;
+            if (string.IsNullOrWhiteSpace(deviceId))
+            {
+                FileLogger.Warning("AudioManager", "Rejected an output switch request with an empty endpoint ID.");
+                return false;
+            }
+
+            int coInitializeHr = CoInitializeEx(IntPtr.Zero, CoInitMultithreaded);
+            bool uninitializeCom = coInitializeHr >= 0;
+            FileLogger.Info("AudioManager", $"Output switch COM initialization HRESULT=0x{coInitializeHr:X8}.");
             try
             {
-                var devices = _deviceEnumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active);
-                bool isActiveOutput = false;
-                foreach (var device in devices)
+                if (coInitializeHr < 0 && coInitializeHr != RpcEChangedMode)
                 {
-                    using (device)
+                    Marshal.ThrowExceptionForHR(coInitializeHr);
+                }
+
+                using var enumerator = new MMDeviceEnumerator();
+                var devices = enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active);
+                string? matchingName = null;
+                foreach (var endpoint in devices)
+                {
+                    using (endpoint)
                     {
-                        if (string.Equals(device.ID, deviceId, StringComparison.OrdinalIgnoreCase))
+                        if (string.Equals(endpoint.ID, deviceId, StringComparison.Ordinal))
                         {
-                            isActiveOutput = true;
-                            break;
+                            matchingName = endpoint.FriendlyName;
                         }
                     }
                 }
-                if (!isActiveOutput)
+                if (matchingName == null)
                 {
-                    FileLogger.Warning("AudioManager", "Refused to select an output endpoint that is not active.");
+                    FileLogger.Warning("AudioManager", $"Endpoint ID '{deviceId}' is not an active render endpoint; no switch was attempted.");
                     return false;
                 }
 
-                var policy = (IPolicyConfig)new PolicyConfigClient();
-                int multimediaHr = policy.SetDefaultEndpoint(deviceId, ERole.eMultimedia);
-                if (multimediaHr < 0)
+                string beforeId = GetDefaultRenderEndpointId(enumerator);
+                FileLogger.Info("AudioManager", $"Switching exact endpoint ID='{deviceId}', name='{matchingName}'. Default multimedia ID before='{beforeId}'.");
+
+                var results = new Dictionary<ERole, int>();
+                foreach (var role in new[] { ERole.eConsole, ERole.eMultimedia, ERole.eCommunications })
                 {
-                    Marshal.ThrowExceptionForHR(multimediaHr);
+                    results[role] = SetDefaultEndpointWithFallback(deviceId, role);
                 }
 
-                int consoleHr = policy.SetDefaultEndpoint(deviceId, ERole.eConsole);
-                if (consoleHr < 0)
-                {
-                    FileLogger.Warning("AudioManager", $"Output switched for multimedia role, but console role returned 0x{consoleHr:X8}.");
-                }
-
+                string afterId = GetDefaultRenderEndpointId(enumerator);
                 VolumeChanged?.Invoke();
-                FileLogger.Info("AudioManager", $"Default output device switched to {deviceId}.");
-                return true;
+                bool multimediaSucceeded = results[ERole.eMultimedia] >= 0;
+                bool defaultChanged = string.Equals(afterId, deviceId, StringComparison.Ordinal);
+                FileLogger.Info("AudioManager", $"Output switch results: eConsole=0x{results[ERole.eConsole]:X8}, eMultimedia=0x{results[ERole.eMultimedia]:X8}, eCommunications=0x{results[ERole.eCommunications]:X8}; default multimedia ID after='{afterId}'.");
+
+                if (!multimediaSucceeded || !defaultChanged)
+                {
+                    FileLogger.Warning("AudioManager", $"Output switch verification failed: requested='{deviceId}', before='{beforeId}', after='{afterId}'.");
+                }
+
+                return multimediaSucceeded && defaultChanged;
             }
             catch (Exception ex)
             {
                 FileLogger.Warning("AudioManager", $"Failed to switch default output device: {ex.Message}");
                 return false;
             }
+            finally
+            {
+                if (uninitializeCom)
+                {
+                    CoUninitialize();
+                }
+            }
+        }
+
+        private static string GetDefaultRenderEndpointId(MMDeviceEnumerator enumerator)
+        {
+            try
+            {
+                using var endpoint = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+                return endpoint.ID;
+            }
+            catch (Exception ex)
+            {
+                FileLogger.Warning("AudioManager", "Could not read the default multimedia render endpoint.", ex);
+                return "";
+            }
+        }
+
+        private static int SetDefaultEndpointWithFallback(string deviceId, ERole role)
+        {
+            int policyConfigHr;
+            try
+            {
+                var policy = (IPolicyConfig)new PolicyConfigClient();
+                try
+                {
+                    policyConfigHr = policy.SetDefaultEndpoint(deviceId, role);
+                }
+                finally
+                {
+                    if (Marshal.IsComObject(policy)) Marshal.FinalReleaseComObject(policy);
+                }
+                FileLogger.Info("AudioManager", $"IPolicyConfig.SetDefaultEndpoint(role={role}) HRESULT=0x{policyConfigHr:X8}.");
+                if (policyConfigHr >= 0) return policyConfigHr;
+            }
+            catch (Exception ex)
+            {
+                policyConfigHr = Marshal.GetHRForException(ex);
+                FileLogger.Warning("AudioManager", $"IPolicyConfig activation/call failed for role={role}, HRESULT=0x{policyConfigHr:X8}; trying the KDE-compatible Vista interface.", ex);
+            }
+
+            int vistaHr;
+            try
+            {
+                var policyVista = (IPolicyConfigVista)new PolicyConfigVistaClient();
+                try
+                {
+                    vistaHr = policyVista.SetDefaultEndpoint(deviceId, role);
+                }
+                finally
+                {
+                    if (Marshal.IsComObject(policyVista)) Marshal.FinalReleaseComObject(policyVista);
+                }
+                FileLogger.Info("AudioManager", $"IPolicyConfigVista.SetDefaultEndpoint(role={role}) HRESULT=0x{vistaHr:X8}.");
+                return vistaHr;
+            }
+            catch (Exception ex)
+            {
+                vistaHr = Marshal.GetHRForException(ex);
+                FileLogger.Error("AudioManager", $"IPolicyConfigVista activation/call failed for role={role}, HRESULT=0x{vistaHr:X8}.", ex);
+                return vistaHr;
+            }
+        }
+
+        private void OnAudioEndpointNotification(string reason, string? endpointId = null)
+        {
+            FileLogger.Info("AudioManager", $"Audio endpoint notification: {reason}; endpointId='{endpointId ?? ""}'. Refresh queued.");
+            // The callback may arrive on an arbitrary COM thread. VolumePlugin coalesces this
+            // event on a timer and performs socket broadcasts from its worker callback.
+            VolumeChanged?.Invoke();
+        }
+
+        private sealed class AudioEndpointNotificationClient : IMMNotificationClient
+        {
+            private readonly AudioManager _owner;
+
+            public AudioEndpointNotificationClient(AudioManager owner) => _owner = owner;
+
+            public void OnDeviceStateChanged(string deviceId, DeviceState newState) =>
+                _owner.OnAudioEndpointNotification($"state={newState}", deviceId);
+
+            public void OnDeviceAdded(string deviceId) => _owner.OnAudioEndpointNotification("added", deviceId);
+
+            public void OnDeviceRemoved(string deviceId) => _owner.OnAudioEndpointNotification("removed", deviceId);
+
+            public void OnDefaultDeviceChanged(DataFlow flow, Role role, string defaultDeviceId)
+            {
+                if (flow == DataFlow.Render)
+                    _owner.OnAudioEndpointNotification($"default changed for {role}", defaultDeviceId);
+            }
+
+            public void OnPropertyValueChanged(string deviceId, PropertyKey key) =>
+                _owner.OnAudioEndpointNotification($"property changed ({key})", deviceId);
         }
 
         [ComImport, Guid("870AF99C-171D-4F9E-AF0D-E63DF40C2BC9")]
         private class PolicyConfigClient { }
+
+        [ComImport, Guid("294935CE-F637-4E7C-A41B-AB255460B862")]
+        private class PolicyConfigVistaClient { }
 
         private enum ERole { eConsole = 0, eMultimedia = 1, eCommunications = 2 }
 
@@ -288,8 +427,38 @@ namespace LinkDeck.Core.Helpers
             int SetEndpointVisibility([MarshalAs(UnmanagedType.LPWStr)] string pszDeviceName, bool bVisible);
         }
 
+        [ComImport, Guid("568B9108-44BF-40B4-9006-86AFE5B5A620"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IPolicyConfigVista
+        {
+            [PreserveSig] int GetMixFormat([MarshalAs(UnmanagedType.LPWStr)] string deviceName, IntPtr format);
+            [PreserveSig] int GetDeviceFormat([MarshalAs(UnmanagedType.LPWStr)] string deviceName, int defaultFormat, IntPtr format);
+            [PreserveSig] int SetDeviceFormat([MarshalAs(UnmanagedType.LPWStr)] string deviceName, IntPtr endpointFormat, IntPtr mixFormat);
+            [PreserveSig] int GetProcessingPeriod([MarshalAs(UnmanagedType.LPWStr)] string deviceName, int defaultPeriod, IntPtr defaultValue, IntPtr minimumValue);
+            [PreserveSig] int SetProcessingPeriod([MarshalAs(UnmanagedType.LPWStr)] string deviceName, IntPtr period);
+            [PreserveSig] int GetShareMode([MarshalAs(UnmanagedType.LPWStr)] string deviceName, IntPtr mode);
+            [PreserveSig] int SetShareMode([MarshalAs(UnmanagedType.LPWStr)] string deviceName, IntPtr mode);
+            [PreserveSig] int GetPropertyValue([MarshalAs(UnmanagedType.LPWStr)] string deviceName, IntPtr key, IntPtr value);
+            [PreserveSig] int SetPropertyValue([MarshalAs(UnmanagedType.LPWStr)] string deviceName, IntPtr key, IntPtr value);
+            [PreserveSig] int SetDefaultEndpoint([MarshalAs(UnmanagedType.LPWStr)] string deviceName, ERole role);
+            [PreserveSig] int SetEndpointVisibility([MarshalAs(UnmanagedType.LPWStr)] string deviceName, int visible);
+        }
+
+        [DllImport("ole32.dll", ExactSpelling = true)]
+        private static extern int CoInitializeEx(IntPtr reserved, uint coInit);
+
+        [DllImport("ole32.dll", ExactSpelling = true)]
+        private static extern void CoUninitialize();
+
         public void Dispose()
         {
+            try
+            {
+                _deviceEnumerator.UnregisterEndpointNotificationCallback(_endpointNotificationClient);
+            }
+            catch (Exception ex)
+            {
+                FileLogger.Warning("AudioManager", "Could not unregister Windows audio endpoint notifications.", ex);
+            }
             _deviceEnumerator.Dispose();
             GC.SuppressFinalize(this);
         }

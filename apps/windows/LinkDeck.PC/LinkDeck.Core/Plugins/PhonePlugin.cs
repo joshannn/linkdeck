@@ -8,7 +8,11 @@ using LinkDeck.Core.Protocol;
 namespace LinkDeck.Core.Plugins
 {
     public record SmsMessage(string Text, long DateMs, bool IsIncoming);
-    public record SmsConversation(string Number, string Name, List<SmsMessage> Messages);
+    public record SmsConversation(string Number, string Name, List<SmsMessage> Messages)
+    {
+        public string DisplayText => string.IsNullOrWhiteSpace(Name) || Name == Number ? Number : $"{Name} ({Number})";
+    }
+    public record PhoneCallRecord(string Number, string Name, string Type, long DateMs, long DurationSeconds);
     public record ActiveCall(string Number, string Name, string EventState, DateTime Timestamp);
 
     /// <summary>
@@ -25,9 +29,12 @@ namespace LinkDeck.Core.Plugins
 
         public ActiveCall? CurrentCall { get; private set; }
         public List<SmsConversation> Conversations { get; private set; } = new();
+        public List<PhoneCallRecord> CallHistory { get; private set; } = new();
 
         public event Action<ActiveCall>? IncomingCallChanged;
         public event Action<List<SmsConversation>>? SmsListUpdated;
+        public event Action<List<PhoneCallRecord>>? CallLogUpdated;
+        public event Action<string, string>? PhoneDataRequestFailed;
         public event Action<string, string>? SmsStatusReceived; // number, status
 
         public PhonePlugin(ConnectionManager connectionManager)
@@ -47,6 +54,10 @@ namespace LinkDeck.Core.Plugins
 
                 case PacketTypes.PhoneSmsList:
                     HandleSmsList(packet);
+                    break;
+
+                case PacketTypes.PhoneCallLogList:
+                    HandleCallLogList(packet);
                     break;
 
                 case PacketTypes.PhoneSmsSent:
@@ -85,6 +96,13 @@ namespace LinkDeck.Core.Plugins
         {
             try
             {
+                if (packet.Body.TryGetProperty("status", out var statusElement) &&
+                    statusElement.GetString() is { Length: > 0 } status && status != "ok")
+                {
+                    PhoneDataRequestFailed?.Invoke("Messages", status);
+                    return;
+                }
+
                 var convos = new List<SmsConversation>();
                 if (packet.Body.TryGetProperty("conversations", out var cArr) && cArr.ValueKind == JsonValueKind.Array)
                 {
@@ -118,6 +136,40 @@ namespace LinkDeck.Core.Plugins
             }
         }
 
+        private void HandleCallLogList(Packet packet)
+        {
+            try
+            {
+                if (packet.Body.TryGetProperty("status", out var statusElement) &&
+                    statusElement.GetString() is { Length: > 0 } status && status != "ok")
+                {
+                    PhoneDataRequestFailed?.Invoke("Call history", status);
+                    return;
+                }
+
+                var calls = new List<PhoneCallRecord>();
+                if (packet.Body.TryGetProperty("calls", out var callArray) && callArray.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var call in callArray.EnumerateArray())
+                    {
+                        string number = call.TryGetProperty("number", out var numberElement) ? numberElement.GetString() ?? "" : "";
+                        string name = call.TryGetProperty("name", out var nameElement) ? nameElement.GetString() ?? number : number;
+                        string type = call.TryGetProperty("type", out var typeElement) ? typeElement.GetString() ?? "other" : "other";
+                        long date = call.TryGetProperty("date", out var dateElement) && dateElement.TryGetInt64(out var dateValue) ? dateValue : 0;
+                        long duration = call.TryGetProperty("durationSeconds", out var durationElement) && durationElement.TryGetInt64(out var durationValue) ? durationValue : 0;
+                        calls.Add(new PhoneCallRecord(number, name, type, date, duration));
+                    }
+                }
+
+                CallHistory = calls;
+                CallLogUpdated?.Invoke(calls);
+            }
+            catch (Exception ex)
+            {
+                FileLogger.Warning("PhonePlugin", $"Error parsing call history: {ex.Message}");
+            }
+        }
+
         private void HandleSmsSentStatus(Packet packet)
         {
             string number = packet.Body.TryGetProperty("number", out var nP) ? nP.GetString() ?? "" : "";
@@ -144,6 +196,11 @@ namespace LinkDeck.Core.Plugins
         public void RequestSmsList(string deviceId)
         {
             _connectionManager.Send(deviceId, new Packet { Type = PacketTypes.PhoneSmsList, Body = JsonSerializer.SerializeToElement(new { }) });
+        }
+
+        public void RequestCallLogList(string deviceId)
+        {
+            _connectionManager.Send(deviceId, new Packet { Type = PacketTypes.PhoneCallLogList, Body = JsonSerializer.SerializeToElement(new { }) });
         }
 
         public void SendSms(string deviceId, string recipientNumber, string text)

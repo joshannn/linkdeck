@@ -50,7 +50,7 @@ namespace LinkDeck.Core.Plugins
                     break;
 
                 case PacketTypes.VolumeSet:
-                    HandleVolumeSet(packet);
+                    HandleVolumeSet(connection, packet);
                     break;
 
                 case PacketTypes.VolumeState:
@@ -94,7 +94,7 @@ namespace LinkDeck.Core.Plugins
                 }),
                 outputs = state.OutputDevices.Select(device => new
                 {
-                    id = device.Id,
+                    deviceId = device.Id,
                     name = device.Name,
                     isDefault = device.IsDefault
                 }),
@@ -104,11 +104,16 @@ namespace LinkDeck.Core.Plugins
             return new Packet { Type = PacketTypes.VolumeState, Body = body };
         }
 
-        private void HandleVolumeSet(Packet packet)
+        private void HandleVolumeSet(DeviceConnection connection, Packet packet)
         {
             var body = packet.Body;
             if (!body.TryGetProperty("target", out var targetProp)) return;
             string target = targetProp.GetString()?.ToLowerInvariant() ?? "";
+
+            if (target == "output")
+            {
+                FileLogger.Info("VolumePlugin", $"Received output switch payload from '{connection.RemoteDeviceName}': {body.GetRawText()}");
+            }
 
             int level = body.TryGetProperty("level", out var lProp) && lProp.TryGetInt32(out var lVal) ? lVal : -1;
             bool? muted = body.TryGetProperty("muted", out var mProp) && (mProp.ValueKind == JsonValueKind.True || mProp.ValueKind == JsonValueKind.False)
@@ -143,14 +148,17 @@ namespace LinkDeck.Core.Plugins
             }
             else if (target == "output")
             {
-                if (body.TryGetProperty("id", out var idProp))
+                if (body.TryGetProperty("deviceId", out var idProp) || body.TryGetProperty("id", out idProp))
                 {
                     var devId = idProp.GetString();
                     if (!string.IsNullOrEmpty(devId))
                     {
-                        _audioManager.SetDefaultOutputDevice(devId);
+                        bool switched = _audioManager.SetDefaultOutputDevice(devId);
+                        FileLogger.Info("VolumePlugin", $"Output switch request for exact device ID '{devId}' completed={switched}.");
                     }
                 }
+                // Return the authoritative device list/default state even if Windows rejected the request.
+                SendPcVolumeState(connection);
             }
         }
 

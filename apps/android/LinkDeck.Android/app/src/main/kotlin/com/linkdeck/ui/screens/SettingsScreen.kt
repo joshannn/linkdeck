@@ -169,11 +169,12 @@ fun SettingsScreen(
                 val notifOk = PermissionHelper.hasNotificationPermission(context)
                 val nearbyOk = PermissionHelper.hasNearbyWifiPermission(context)
                 val smsOk = PermissionHelper.hasSmsPermissions(context)
+                val callLogOk = PermissionHelper.hasCallLogPermission(context)
                 val phoneOk = PermissionHelper.hasPhoneStatePermission(context)
 
                 PermissionCard(
                     title = "Runtime Permissions (Calls, SMS, Notifications, Wi-Fi)",
-                    status = "Notifications: ${okStr(notifOk)} • Nearby Wi-Fi: ${okStr(nearbyOk)} • SMS: ${okStr(smsOk)} • Phone: ${okStr(phoneOk)}",
+                    status = "Notifications: ${okStr(notifOk)} • Nearby Wi-Fi: ${okStr(nearbyOk)} • SMS: ${okStr(smsOk)} • Call history: ${okStr(callLogOk)} • Phone: ${okStr(phoneOk)}",
                     actionLabel = "Grant Permissions",
                     onClick = {
                         val list = buildList {

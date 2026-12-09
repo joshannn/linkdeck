@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "LinkDeck Browser Media",
+  "version": "1.0.0",
+  "description": "Adds per-tab Chromium media discovery and control to LinkDeck over a trusted loopback connection.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEApAVhgvXZw1qRr6WLzXyNqCspHz0uvzwQVdwdhYNoVrt2V5CtErp7tGdG3KXY8Ev0WwvvXHk4FJtcOpNK94CwR7QA3AjithW0lECndalELdMO7ZRW0FzawjFT9GQB480xOO17NPk0MqowHaTMM0hgmvpp+2cOCLC/4T/ka/UgyzN9U9t89Cz2m6yqVwTel6rcG2Evo3KKfU4aWPFg2plEoxLLW0BsVatpBRiVtt6S9vjrKENGGLh/MjxgfxpZOCLJGnvxgGMyNy1Mr9V3jOP0xW4cTxavdwvMRrdvKLmbuzK936sFL5x1C4P7zMB0K1LkfdxHb4uusowYUn4W7gSH8QIDAQAB",
+  "permissions": ["tabs", "scripting", "storage"],
+  "host_permissions": ["<all_urls>"],
+  "background": { "service_worker": "service-worker.js" },
+  "action": { "default_popup": "popup.html", "default_title": "LinkDeck Browser Media" },
+  "options_page": "options.html",
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'self'; connect-src ws://127.0.0.1:17162"
+  }
+}

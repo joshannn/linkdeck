@@ -26,7 +26,18 @@ import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import java.io.File
 
-data class PcPlayer(val id: String, val name: String, val isActive: Boolean)
+data class PcPlayer(
+    val id: String,
+    val name: String,
+    val isActive: Boolean,
+    val title: String = "",
+    val artist: String = "",
+    val album: String = "",
+    val positionMs: Long = 0L,
+    val durationMs: Long = 0L,
+    val isPlaying: Boolean = false,
+    val albumArtAvailable: Boolean = false
+)
 
 data class PcMediaState(
     val title: String = "",
@@ -110,7 +121,27 @@ class MediaPlugin(
                     val id = el["id"]?.jsonPrimitive?.content ?: ""
                     val pName = el["name"]?.jsonPrimitive?.content ?: id
                     val active = el["isActive"]?.jsonPrimitive?.booleanOrNull ?: false
-                    playersList.add(PcPlayer(id, pName, active))
+                    val playerTitle = el["title"]?.jsonPrimitive?.content ?: ""
+                    val playerArtist = el["artist"]?.jsonPrimitive?.content ?: ""
+                    val playerAlbum = el["album"]?.jsonPrimitive?.content ?: ""
+                    val playerPosition = el["position"]?.jsonPrimitive?.longOrNull ?: 0L
+                    val playerDuration = el["duration"]?.jsonPrimitive?.longOrNull ?: 0L
+                    val playerPlaying = el["playing"]?.jsonPrimitive?.booleanOrNull ?: false
+                    val playerHasArt = el["albumArtAvailable"]?.jsonPrimitive?.booleanOrNull ?: false
+                    playersList.add(
+                        PcPlayer(
+                            id = id,
+                            name = pName,
+                            isActive = active,
+                            title = playerTitle,
+                            artist = playerArtist,
+                            album = playerAlbum,
+                            positionMs = playerPosition,
+                            durationMs = playerDuration,
+                            isPlaying = playerPlaying,
+                            albumArtAvailable = playerHasArt
+                        )
+                    )
                 }
             }
 

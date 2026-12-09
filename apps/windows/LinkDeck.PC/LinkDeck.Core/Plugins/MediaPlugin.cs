@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Linq;
 using System.Text.Json;
 using System.Threading.Tasks;
 using LinkDeck.Core.Helpers;
@@ -80,7 +81,19 @@ namespace LinkDeck.Core.Plugins
                 shuffle = state.Shuffle,
                 repeat = state.Repeat,
                 speed = state.PlaybackSpeed,
-                players = state.Players,
+                players = state.Players.Select(player => new
+                {
+                    id = player.Id,
+                    name = player.Name,
+                    isActive = player.IsActive,
+                    title = player.Title,
+                    artist = player.Artist,
+                    album = player.Album,
+                    position = player.PositionMs,
+                    duration = player.DurationMs,
+                    playing = player.IsPlaying,
+                    albumArtAvailable = player.AlbumArtAvailable
+                }),
                 activePlayer = state.ActivePlayerId,
                 albumArtAvailable = state.AlbumArtAvailable
             });
@@ -102,7 +115,19 @@ namespace LinkDeck.Core.Plugins
                 shuffle = state.Shuffle,
                 repeat = state.Repeat,
                 speed = state.PlaybackSpeed,
-                players = state.Players,
+                players = state.Players.Select(player => new
+                {
+                    id = player.Id,
+                    name = player.Name,
+                    isActive = player.IsActive,
+                    title = player.Title,
+                    artist = player.Artist,
+                    album = player.Album,
+                    position = player.PositionMs,
+                    duration = player.DurationMs,
+                    playing = player.IsPlaying,
+                    albumArtAvailable = player.AlbumArtAvailable
+                }),
                 activePlayer = state.ActivePlayerId,
                 albumArtAvailable = state.AlbumArtAvailable
             });

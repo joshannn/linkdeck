@@ -7,6 +7,8 @@ using System.Threading.Tasks;
 using LinkDeck.Core.Logging;
 using LinkDeck.Core.Protocol;
 using Microsoft.Toolkit.Uwp.Notifications;
+using Windows.UI.Notifications;
+using Windows.UI.Notifications.Management;
 
 namespace LinkDeck.Core.Plugins
 {
@@ -33,6 +35,8 @@ namespace LinkDeck.Core.Plugins
         private readonly ConcurrentDictionary<string, MirroredNotification> _activeNotifications = new();
         private readonly ConcurrentDictionary<string, bool> _blockedApps = new(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, string> _notificationDeviceMap = new(); // notifId -> deviceId
+        private UserNotificationListener? _windowsListener;
+        private bool _windowsListenerSubscribed;
 
         public bool IsDoNotDisturb { get; set; } = false;
 
@@ -49,12 +53,112 @@ namespace LinkDeck.Core.Plugins
             try
             {
                 ToastNotificationManagerCompat.OnActivated += OnToastActivated;
+                _windowsListener = UserNotificationListener.Current;
+                if (_windowsListener.GetAccessStatus() == UserNotificationListenerAccessStatus.Allowed)
+                    StartWindowsNotificationListener();
             }
             catch (Exception ex)
             {
-                FileLogger.Warning("NotificationPlugin", $"Toast manager init warning: {ex.Message}");
+                FileLogger.Warning("NotificationPlugin", $"Windows notification mirroring is unavailable until LinkDeck has package identity and listener access: {ex.Message}");
             }
             return Task.CompletedTask;
+        }
+
+        /// <summary>Must be invoked by an explicit user action on the WinForms UI thread.</summary>
+        public async Task<string> RequestWindowsNotificationAccessAsync()
+        {
+            try
+            {
+                _windowsListener ??= UserNotificationListener.Current;
+                var access = await _windowsListener.RequestAccessAsync();
+                if (access != UserNotificationListenerAccessStatus.Allowed)
+                    return access == UserNotificationListenerAccessStatus.Denied
+                        ? "Windows notification access was denied. Change it in Windows Settings to enable mirroring."
+                        : "Windows notification access was not granted.";
+
+                StartWindowsNotificationListener();
+                await SyncCurrentWindowsNotificationsAsync();
+                return "Windows notification access is enabled. New Windows alerts will appear on Android.";
+            }
+            catch (Exception ex)
+            {
+                FileLogger.Warning("NotificationPlugin", $"Could not request Windows notification access: {ex.Message}");
+                return "Windows notification access requires the signed LinkDeck identity package and user permission. Install the identity-enabled Windows release, then try again.";
+            }
+        }
+
+        private void StartWindowsNotificationListener()
+        {
+            if (_windowsListener == null || _windowsListenerSubscribed) return;
+            _windowsListener.NotificationChanged += OnWindowsNotificationChanged;
+            _windowsListenerSubscribed = true;
+            FileLogger.Info("NotificationPlugin", "Windows notification listener is active");
+        }
+
+        private void OnWindowsNotificationChanged(UserNotificationListener sender, UserNotificationChangedEventArgs args)
+        {
+            if (args.ChangeKind == UserNotificationChangedKind.Added)
+                _ = ForwardWindowsNotificationAsync(args.UserNotificationId);
+            else if (args.ChangeKind == UserNotificationChangedKind.Removed)
+                _connectionManager.Broadcast(new Packet
+                {
+                    Type = PacketTypes.NotificationDismiss,
+                    Body = JsonSerializer.SerializeToElement(new { id = args.UserNotificationId.ToString(System.Globalization.CultureInfo.InvariantCulture) })
+                });
+        }
+
+        private async Task SyncCurrentWindowsNotificationsAsync()
+        {
+            if (_windowsListener == null || _windowsListener.GetAccessStatus() != UserNotificationListenerAccessStatus.Allowed) return;
+            try
+            {
+                var notifications = await _windowsListener.GetNotificationsAsync(NotificationKinds.Toast);
+                foreach (var notification in notifications)
+                    await ForwardWindowsNotificationAsync(notification.Id);
+            }
+            catch (Exception ex)
+            {
+                FileLogger.Warning("NotificationPlugin", $"Could not sync current Windows notifications: {ex.Message}");
+            }
+        }
+
+        private Task ForwardWindowsNotificationAsync(uint notificationId)
+        {
+            try
+            {
+                if (_windowsListener == null || _windowsListener.GetAccessStatus() != UserNotificationListenerAccessStatus.Allowed) return Task.CompletedTask;
+                var notification = _windowsListener.GetNotification(notificationId);
+                if (notification == null) return Task.CompletedTask;
+
+                var appName = notification.AppInfo?.DisplayInfo?.DisplayName ?? "Windows";
+                if (string.Equals(appName, "LinkDeck", StringComparison.OrdinalIgnoreCase)) return Task.CompletedTask;
+
+                var binding = notification.Notification?.Visual?.GetBinding(KnownNotificationBindings.ToastGeneric);
+                if (binding == null) return Task.CompletedTask;
+                var texts = binding.GetTextElements().Select(element => element.Text).Where(text => !string.IsNullOrWhiteSpace(text)).ToArray();
+                if (texts.Length == 0) return Task.CompletedTask;
+
+                var body = new
+                {
+                    id = notificationId.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    source = "windows",
+                    app = appName,
+                    title = texts[0],
+                    text = string.Join(Environment.NewLine, texts.Skip(1))
+                };
+                _connectionManager.Broadcast(new Packet
+                {
+                    Type = PacketTypes.NotificationPost,
+                    Body = JsonSerializer.SerializeToElement(body)
+                });
+                FileLogger.Debug("NotificationPlugin", $"Forwarded a Windows notification from {appName}");
+                return Task.CompletedTask;
+            }
+            catch (Exception ex)
+            {
+                FileLogger.Debug("NotificationPlugin", $"Could not forward Windows notification {notificationId}: {ex.Message}");
+                return Task.CompletedTask;
+            }
         }
 
         public IReadOnlyCollection<string> GetBlockedApps() => _blockedApps.Keys.ToList();
@@ -110,6 +214,7 @@ namespace LinkDeck.Core.Plugins
             }
 
             NotificationPosted?.Invoke(notif);
+            FileLogger.Info("NotificationPlugin", "Received notification from a paired phone");
             ShowWindowsToast(notif);
         }
 
@@ -144,6 +249,7 @@ namespace LinkDeck.Core.Plugins
                 }
 
                 builder.Show();
+                FileLogger.Info("NotificationPlugin", "Displayed mirrored phone notification on Windows");
             }
             catch (Exception ex)
             {
@@ -219,6 +325,11 @@ namespace LinkDeck.Core.Plugins
                 ToastNotificationManagerCompat.OnActivated -= OnToastActivated;
             }
             catch { }
+            if (_windowsListener != null && _windowsListenerSubscribed)
+            {
+                _windowsListener.NotificationChanged -= OnWindowsNotificationChanged;
+                _windowsListenerSubscribed = false;
+            }
             return Task.CompletedTask;
         }
     }

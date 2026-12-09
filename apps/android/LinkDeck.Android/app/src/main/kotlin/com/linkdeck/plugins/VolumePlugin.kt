@@ -20,7 +20,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 
 data class PcAppVolume(val name: String, val pid: Int, val level: Int, val muted: Boolean)
-data class PcAudioOutput(val id: String, val name: String, val isDefault: Boolean)
+data class PcAudioOutput(val deviceId: String, val name: String, val isDefault: Boolean)
 
 data class PcVolumeState(
     val masterLevel: Int = 50,
@@ -89,7 +89,9 @@ class VolumePlugin(
             val outputs = mutableListOf<PcAudioOutput>()
             body["outputs"]?.jsonArray?.forEach { el ->
                 if (el is JsonObject) {
-                    val id = el["id"]?.jsonPrimitive?.content ?: ""
+                    val id = el["deviceId"]?.jsonPrimitive?.content
+                        ?: el["id"]?.jsonPrimitive?.content
+                        ?: ""
                     val name = el["name"]?.jsonPrimitive?.content ?: "Speaker"
                     val isDef = el["isDefault"]?.jsonPrimitive?.booleanOrNull ?: false
                     outputs.add(PcAudioOutput(id, name, isDef))
@@ -204,8 +206,9 @@ class VolumePlugin(
     fun setOutputDevice(deviceId: String, outputId: String) {
         val body = buildJsonObject {
             put("target", "output")
-            put("id", outputId)
+            put("deviceId", outputId)
         }
+        Logger.i("VolumePlugin", "Sending PC output switch payload: $body")
         connectionManager.send(deviceId, Packet(type = PacketType.VOLUME_SET, body = body))
     }
 
