@@ -1,5 +1,5 @@
 #define AppName "LinkDeck"
-#define AppVersion "1.1.5"
+#define AppVersion "1.1.6"
 #define AppPublisher "LinkDeck"
 #define AppURL "https://github.com/joshannn/linkdeck"
 #define AppExeName "LinkDeck.App.exe"
@@ -23,7 +23,7 @@ ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
 OutputDir={#RepoRoot}distribution\releases
 OutputBaseFilename=LinkDeck-Setup-{#AppVersion}
-SetupIconFile={#RepoRoot}apps\windows\LinkDeck.PC\LinkDeck.App\Resources\tray_connected.ico
+SetupIconFile={#RepoRoot}apps\windows\LinkDeck.PC\LinkDeck.App\Resources\linkdeck.ico
 UninstallDisplayIcon={app}\{#AppExeName}
 UninstallDisplayName={#AppName}
 WizardStyle=modern
@@ -32,8 +32,8 @@ SolidCompression=yes
 CloseApplications=yes
 RestartApplications=no
 SetupLogging=yes
-VersionInfoVersion=1.1.5.0
-VersionInfoProductVersion=1.1.5.0
+VersionInfoVersion=1.1.6.0
+VersionInfoProductVersion=1.1.6.0
 VersionInfoDescription=LinkDeck Windows Installer
 VersionInfoProductName=LinkDeck
 

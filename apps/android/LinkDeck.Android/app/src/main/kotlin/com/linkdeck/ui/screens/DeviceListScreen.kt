@@ -2,6 +2,7 @@ package com.linkdeck.ui.screens
 
 import android.net.Uri
 import android.widget.Toast
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -69,8 +70,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.linkdeck.R
 import com.linkdeck.plugins.MicPlugin
 import com.linkdeck.plugins.PingPlugin
 import com.linkdeck.plugins.WolPlugin
@@ -121,7 +124,7 @@ fun DeviceListScreen(
 
     if (service == null || !isReady) {
         Scaffold(
-            topBar = { TopAppBar(title = { Text("LinkDeck") }) }
+            topBar = { TopAppBar(title = { LinkDeckBrandTitle() }) }
         ) { padding ->
             Column(
                 modifier = Modifier
@@ -164,7 +167,7 @@ fun DeviceListScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("LinkDeck") },
+                title = { LinkDeckBrandTitle() },
                 actions = {
                     IconButton(onClick = {
                         scope.launch { service.preferences.setDndMode(!dndEnabled) }
@@ -505,6 +508,19 @@ fun DeviceListScreen(
                 TextButton(onClick = { showWolDialog = null }) { Text("Cancel") }
             }
         )
+    }
+}
+
+@Composable
+private fun LinkDeckBrandTitle() {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Image(
+            painter = painterResource(id = R.drawable.linkdeck_mark),
+            contentDescription = null,
+            modifier = Modifier.size(32.dp)
+        )
+        Spacer(modifier = Modifier.width(10.dp))
+        Text("LinkDeck")
     }
 }
 

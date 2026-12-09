@@ -2,4 +2,5 @@
 <resources>
     <color name="linkdeck_primary">#FF0061A4</color>
     <color name="linkdeck_surface">#FFFDFCFF</color>
+    <color name="linkdeck_icon_background">#0C1220</color>
 </resources>

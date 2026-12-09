@@ -14,8 +14,11 @@ Windows host (C# / .NET / WinForms)
 - `apps/windows/LinkDeck.PC/` contains the Windows tray app, shared protocol/core library, and .NET unit tests.
 - Both clients use LinkDeck's paired-device protocol. Screen video uses a separate mutually authenticated TLS stream.
 - `packaging/windows/` contains the Windows installer definition and repeatable packaging script.
+- `assets/branding/` contains the supplied LinkDeck logo and its app-mark crop; `tools/branding/generate_brand_assets.py` regenerates Android launcher and Windows app/tray icons from that source image.
 - `distribution/releases/` is the local output folder for versioned packages; binaries are published as GitHub Release assets rather than committed to Git history.
 - `docs/` contains setup notes, project history, and the Obsidian map.
+
+To regenerate the branding assets after changing the source image, install Pillow with `py -m pip install Pillow`, then run `py tools/branding/generate_brand_assets.py` from the repository root.
 
 ## Tech stack
 
@@ -35,8 +38,8 @@ Windows host (C# / .NET / WinForms)
 
 ### Install the packaged applications
 
-1. Download and run [LinkDeck for Windows](https://github.com/joshannn/linkdeck/releases/latest/download/LinkDeck-Setup-1.1.5.exe).
-2. Download and install [LinkDeck for Android](https://github.com/joshannn/linkdeck/releases/latest/download/LinkDeck-Android-1.1.5.apk). The APK is signed with the LinkDeck debug key and uses package ID `com.linkdeck.debug`; version 1.1.5 uses version code 7 so it updates the previously installed 1.1.4 (version code 6).
+1. Download and run [LinkDeck for Windows](https://github.com/joshannn/linkdeck/releases/latest/download/LinkDeck-Setup-1.1.6.exe).
+2. Download and install [LinkDeck for Android](https://github.com/joshannn/linkdeck/releases/latest/download/LinkDeck-Android-1.1.6.apk). The APK is signed with the LinkDeck debug key and uses package ID `com.linkdeck.debug`; version 1.1.6 uses version code 8 so it updates the previously installed 1.1.5 (version code 7).
 3. Allow LinkDeck through Windows Firewall for the trusted LAN. The LinkDeck rule covers TCP `17160–17260` and UDP `17160`.
 4. Start both apps, pair the devices using the confirmation shown on each, then select a feature from the Android device list.
 
@@ -59,7 +62,7 @@ From the repository root:
 powershell -ExecutionPolicy Bypass -File packaging\windows\build-installer.ps1
 ```
 
-The script publishes a self-contained Windows x64 app and writes `distribution/releases/LinkDeck-Setup-1.1.5.exe`. It also signs a sparse identity package using a local development certificate so Windows can offer notification-listener access. The optional installer task trusts the self-signed public certificate in the machine-wide Trusted Root store (with UAC); the private key remains in the Windows certificate store and must never be committed. The user must enable notification access from LinkDeck's tray menu and accept Windows' permission prompt. A public code-signing certificate is needed for friction-free production distribution.
+The script publishes a self-contained Windows x64 app and writes `distribution/releases/LinkDeck-Setup-1.1.6.exe`. It also signs a sparse identity package using a local development certificate so Windows can offer notification-listener access. The optional installer task trusts the self-signed public certificate in the machine-wide Trusted Root store (with UAC); the private key remains in the Windows certificate store and must never be committed. The user must enable notification access from LinkDeck's tray menu and accept Windows' permission prompt. A public code-signing certificate is needed for friction-free production distribution.
 
 ## Screen sharing
 
