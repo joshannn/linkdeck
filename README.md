@@ -35,8 +35,8 @@ Windows host (C# / .NET / WinForms)
 
 ### Install the packaged applications
 
-1. Download and run [LinkDeck for Windows](https://github.com/joshannn/linkdeck-private/releases/latest/download/LinkDeck-Setup-1.1.1.exe).
-2. Download and install [LinkDeck for Android](https://github.com/joshannn/linkdeck-private/releases/latest/download/LinkDeck-Android-1.1.1.apk). The APK is debug-signed and uses package ID `com.linkdeck.debug`.
+1. Download and run [LinkDeck for Windows](https://github.com/joshannn/linkdeck/releases/latest/download/LinkDeck-Setup-1.1.5.exe).
+2. Download and install [LinkDeck for Android](https://github.com/joshannn/linkdeck/releases/latest/download/LinkDeck-Android-1.1.5.apk). The APK is signed with the LinkDeck debug key and uses package ID `com.linkdeck.debug`; version 1.1.5 uses version code 7 so it updates the previously installed 1.1.4 (version code 6).
 3. Allow LinkDeck through Windows Firewall for the trusted LAN. The LinkDeck rule covers TCP `17160–17260` and UDP `17160`.
 4. Start both apps, pair the devices using the confirmation shown on each, then select a feature from the Android device list.
 
@@ -59,11 +59,19 @@ From the repository root:
 powershell -ExecutionPolicy Bypass -File packaging\windows\build-installer.ps1
 ```
 
-The script publishes a self-contained Windows x64 app and writes `distribution/releases/LinkDeck-Setup-1.1.1.exe`.
+The script publishes a self-contained Windows x64 app and writes `distribution/releases/LinkDeck-Setup-1.1.5.exe`. It also signs a sparse identity package using a local development certificate so Windows can offer notification-listener access. The optional installer task trusts the self-signed public certificate in the machine-wide Trusted Root store (with UAC); the private key remains in the Windows certificate store and must never be committed. The user must enable notification access from LinkDeck's tray menu and accept Windows' permission prompt. A public code-signing certificate is needed for friction-free production distribution.
 
 ## Screen sharing
 
-Screen Share mirrors the PC's primary display to Android or the Android display to Windows. It does not create a virtual extended desktop. Android requests system screen-capture consent for every phone-sharing session. Remote touch, text, and common keys require opt-in on both devices; controlling Android also requires enabling LinkDeck Remote Input in Accessibility settings and selecting LinkDeck Remote Keyboard for text input. See [Screen sharing setup](docs/SCREEN_SHARE.md).
+Screen Share mirrors the PC's primary display to Android or the Android display to Windows. The Android PC viewer becomes immersive full-screen when the first frame arrives; Android Back exits and stops that session. It does not create a virtual extended desktop. Android requests system screen-capture consent for every phone-sharing session. Remote touch, text, and common keys require opt-in on both devices; controlling Android also requires enabling LinkDeck Remote Input in Accessibility settings and selecting LinkDeck Remote Keyboard for text input. See [Screen sharing setup](docs/SCREEN_SHARE.md).
+
+## Phone notifications, calls, and messages
+
+Android call history and SMS conversations are fetched on demand from the Windows tray menu **Phone Call History & Messages...**; Android requires the related runtime permissions. Android notifications are forwarded through the existing notification listener. Windows notifications can be mirrored to Android after installing the identity-enabled Windows installer and accepting notification access from **Enable Windows notifications on Android...** in the tray menu. Phone history contents are requested only when its window is opened or refreshed.
+
+## Browser media
+
+Chrome and Chromium based browser tabs can appear beside native Windows media sessions. Use the Windows tray menu's **Browser Media Extension Setup...** item to load the included unpacked extension and copy its per-PC token into the extension Options page. The extension needs permission to inspect media metadata in web tabs; it sends only media-session fields and playback state to the loopback-only host bridge. See [Browser media setup and limits](docs/BROWSER_MEDIA.md).
 
 ## Environment variables and secrets
 
@@ -78,6 +86,8 @@ No environment variables or external credentials are required for the current ap
 ## Documentation and validation
 
 - [Screen sharing setup](docs/SCREEN_SHARE.md)
+- [Browser media setup and limits](docs/BROWSER_MEDIA.md)
+- [Mirror capture and latency measurements](docs/MIRROR_BENCHMARKS.md)
 - [Session work log](docs/SESSION_WORK_2026-12-07.md)
 - [Obsidian project map](docs/obsidian/LinkDeck%20Map.md)
 
