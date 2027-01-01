@@ -72,6 +72,11 @@ fun ScreenShareScreen(service: LinkDeckService?, deviceId: String, onBack: () ->
     if (service == null) return
     val context = LocalContext.current
     val plugin = remember(service) { service.screenSharePlugin }
+    val owner by plugin.owner.collectAsState()
+    if (owner != null && owner != deviceId) {
+        Button(onClick = onBack) { Text("Another device is sharing. Go back") }
+        return
+    }
     val status by plugin.status.collectAsState()
     val message by plugin.statusMessage.collectAsState()
     val frame by plugin.latestFrame.collectAsState()

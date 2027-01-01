@@ -192,7 +192,7 @@ class MediaPlugin(
             fileName = "album_art_$transferId.jpg",
             expectedBytes = packet.payloadSize,
             expectedChecksum = packet.payloadChecksum,
-            expectedPeerFingerprint = connection.remoteFingerprint,
+            peer = connection, packetType = PacketType.MEDIA_ALBUMART,
             onProgress = {},
             onComplete = { file ->
                 if (file != null && file.exists()) {

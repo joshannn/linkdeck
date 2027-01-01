@@ -123,7 +123,7 @@ namespace LinkDeck.Core.Plugins
                     sourceStream: ms,
                     totalBytes: length,
                     fileName: "clipboard.png",
-                    expectedPeerFingerprint: connection.RemoteFingerprint
+                    peer: connection, packetType: PacketTypes.ClipboardContent
                 ).ConfigureAwait(false);
 
                 var body = JsonSerializer.SerializeToElement(new { isImage = true, transferId });
@@ -173,7 +173,7 @@ namespace LinkDeck.Core.Plugins
                         fileName: "received_clipboard.png",
                         expectedBytes: packet.PayloadSize,
                         expectedChecksum: packet.PayloadChecksum,
-                        expectedPeerFingerprint: connection.RemoteFingerprint
+                        peer: connection, packetType: PacketTypes.ClipboardContent
                     ).ConfigureAwait(false);
 
                     if (downloadedFile != null && File.Exists(downloadedFile))

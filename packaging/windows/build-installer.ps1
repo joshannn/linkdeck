@@ -7,7 +7,7 @@ $publishStagingDir = Join-Path $env:TEMP ("LinkDeckPublish-" + [guid]::NewGuid()
 $buildOutputRoot = Join-Path $env:TEMP 'LinkDeckInstallerBuildOutput'
 $scriptPath = Join-Path $PSScriptRoot 'LinkDeck.iss'
 $outputDir = Join-Path $repoRoot 'distribution\releases'
-$appVersion = '1.1.6'
+$appVersion = '1.2.0'
 $identityAppManifest = Join-Path $PSScriptRoot 'LinkDeck.App.manifest'
 
 $dotnet = $null

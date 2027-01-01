@@ -46,12 +46,8 @@ class PluginManager(
             return
         }
 
-        // Check per-device enabled plugins
-        val paired = pairingManager.getPairedDevice(devId)
-        if (paired != null && paired.enabledPlugins.isNotEmpty() && !paired.enabledPlugins.contains(matchingPlugin.name)) {
-            Logger.d("PluginManager", "Plugin ${matchingPlugin.name} is disabled for device $devId")
-            return
-        }
+        // The service dispatches asynchronously. Recheck after the coroutine handoff.
+        if (!pairingManager.isDevicePaired(devId) || !connection.allows(packet.type, sending = false)) return
 
         try {
             matchingPlugin.handlePacket(connection, packet)

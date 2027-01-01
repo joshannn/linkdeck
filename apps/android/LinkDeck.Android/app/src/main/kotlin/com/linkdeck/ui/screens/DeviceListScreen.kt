@@ -27,7 +27,6 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DoNotDisturbOff
 import androidx.compose.material.icons.filled.DoNotDisturbOn
 import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Keyboard
 import androidx.compose.material.icons.filled.Mic
@@ -231,6 +230,7 @@ fun DeviceListScreen(
                     val online = conn != null
                     val disc = discoveredDevices[dev.deviceId]
                     val addressText = when {
+                        dev.connectionPaused -> "Paused • Resume in Privacy"
                         online -> "${conn?.socket?.inetAddress?.hostAddress ?: "LAN"} • Connected"
                         disc != null -> "${disc.host}:${disc.port} • Discovered"
                         else -> "Offline"
@@ -255,7 +255,9 @@ fun DeviceListScreen(
                                 deviceType = "desktop",
                                 onClick = {
                                     service.activeTargetDeviceId = dev.deviceId
-                                    if (!online && disc != null) {
+                                    if (dev.connectionPaused) {
+                                        onNavigateToPluginSettings(dev.deviceId)
+                                    } else if (!online && disc != null) {
                                         service.connectionManager.connectToDevice(
                                             disc.host, disc.port, dev.certFingerprint
                                         )
@@ -279,7 +281,7 @@ fun DeviceListScreen(
                                         Spacer(Modifier.width(4.dp))
                                         Text("Ping")
                                     }
-                                } else {
+                                } else if (!dev.connectionPaused) {
                                     OutlinedButton(
                                         onClick = {
                                             wolMacInput = dev.macAddress ?: ""
@@ -293,8 +295,8 @@ fun DeviceListScreen(
                                     }
                                 }
 
-                                IconButton(onClick = { onNavigateToPluginSettings(dev.deviceId) }) {
-                                    Icon(Icons.Default.Extension, contentDescription = "Plugins")
+                                TextButton(onClick = { onNavigateToPluginSettings(dev.deviceId) }) {
+                                    Text("Privacy")
                                 }
                                 IconButton(onClick = {
                                     renameInput = dev.deviceName
@@ -386,7 +388,9 @@ fun DeviceListScreen(
                         isConnected = false,
                         deviceType = disc.deviceType,
                         onClick = {
-                            service.connectionManager.initiatePairing(disc.host, disc.port)
+                            service.connectionManager.initiatePairing(
+                                disc.host, disc.port, disc.deviceId.takeUnless { it == "manual-${disc.host}:${disc.port}" }
+                            )
                             Toast.makeText(context, "Requesting pairing with ${disc.deviceName}...", Toast.LENGTH_SHORT).show()
                         }
                     )
@@ -459,7 +463,9 @@ fun DeviceListScreen(
             text = { Text("This device will no longer be trusted until you pair again.") },
             confirmButton = {
                 Button(onClick = {
-                    service.connectionManager.unpairDevice(dev.deviceId)
+                    if (!service.connectionManager.unpairDevice(dev)) {
+                        Toast.makeText(context, "Could not remove this pairing. Refresh and try again.", Toast.LENGTH_SHORT).show()
+                    }
                     showUnpairConfirm = null
                 }) { Text("Unpair") }
             },
@@ -490,13 +496,14 @@ fun DeviceListScreen(
                     val mac = wolMacInput.trim()
                     if (mac.isNotEmpty()) {
                         scope.launch {
-                            service.pairingManager.confirmPairing(
-                                deviceId = dev.deviceId,
-                                deviceName = dev.deviceName,
-                                remoteFingerprint = dev.certFingerprint,
-                                macAddress = mac,
-                                supportedPlugins = dev.enabledPlugins
-                            )
+                            if (service.pairingManager.getPairedDevice(dev.deviceId)?.sendPlugins?.contains("wol") != true) {
+                                Toast.makeText(context, "Wake-on-LAN sending is disabled", Toast.LENGTH_SHORT).show()
+                                return@launch
+                            }
+                            if (!service.pairingManager.updateMacAddress(dev, mac)) {
+                                Toast.makeText(context, "Could not update this device", Toast.LENGTH_SHORT).show()
+                                return@launch
+                            }
                             wolPlugin?.sendWakeOnLan(mac)
                             Toast.makeText(context, "WoL packet sent to $mac", Toast.LENGTH_SHORT).show()
                         }

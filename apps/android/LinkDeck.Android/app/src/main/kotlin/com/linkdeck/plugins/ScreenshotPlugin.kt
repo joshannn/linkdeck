@@ -61,7 +61,7 @@ class ScreenshotPlugin(
             fileName = "screenshot_$transferId.jpg",
             expectedBytes = packet.payloadSize,
             expectedChecksum = packet.payloadChecksum,
-            expectedPeerFingerprint = connection.remoteFingerprint,
+            peer = connection, packetType = PacketType.SCREENSHOT_RESULT,
             onProgress = {},
             onComplete = { file ->
                 _isLoadingFlow.value = false

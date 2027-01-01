@@ -42,17 +42,23 @@ class DeviceConnection(
     val socket: SSLSocket,
     private val scope: CoroutineScope,
     val isIncoming: Boolean,
+    identity: Packet,
+    private val authorize: (DeviceConnection, String, Boolean) -> Boolean,
     private val onPacketReceived: (DeviceConnection, Packet) -> Unit,
     private val onDisconnected: (DeviceConnection, String?) -> Unit
-) {
+) : PairingPeer {
     private val _state = MutableStateFlow<ConnectionState>(ConnectionState.Connected)
     val state: StateFlow<ConnectionState> = _state.asStateFlow()
 
-    var remoteDeviceId: String? = null
+    override var remoteDeviceId: String? = null
         private set
-    var remoteDeviceName: String? = null
+    override var remoteDeviceName: String? = null
         private set
-    var remoteFingerprint: String? = null
+    override var remoteFingerprint: String? = null
+        private set
+
+    internal val activity = SessionActivity()
+    internal var capabilities: Set<String>? = null
         private set
 
     val roundTripTimeMs = AtomicLong(0L)
@@ -82,20 +88,42 @@ class DeviceConnection(
             remoteFingerprint = CertificateManager.getFingerprint(peerCert)
         }
 
+        // Constructed on IO. Always flush identity before the reader can send a pair request.
+        framer.writePacket(identity)
+    }
+
+    internal fun start() {
+        if (isClosed.get()) return
         startReader()
         startWriter()
         startHeartbeat()
     }
 
-    fun setIdentity(deviceId: String, deviceName: String) {
+    override val availableForPairing: Boolean
+        get() = !isClosed.get() && state.value === ConnectionState.Connected
+
+    // On IO only. PacketFramer serializes writes with the regular writer and flushes.
+    override fun writePairing(packet: Packet): Boolean {
+        if (!availableForPairing || packet.type !in setOf(PacketType.PAIR_REQUEST, PacketType.PAIR_ACCEPT, PacketType.PAIR_REJECT)) return false
+        return try {
+            framer.writePacket(packet)
+            availableForPairing
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    internal fun setIdentity(deviceId: String, deviceName: String, plugins: Set<String>?) {
+        capabilities = plugins
         this.remoteDeviceId = deviceId
         this.remoteDeviceName = deviceName
     }
 
-    fun setPaired(deviceId: String, deviceName: String) {
-        this.remoteDeviceId = deviceId
-        this.remoteDeviceName = deviceName
-        _state.value = ConnectionState.Paired(deviceId, deviceName)
+    internal fun setPaired(): Boolean {
+        val id = remoteDeviceId ?: return false
+        return !isClosed.get() && _state.compareAndSet(
+            ConnectionState.Connected, ConnectionState.Paired(id, remoteDeviceName ?: "PC")
+        )
     }
 
     /**
@@ -104,9 +132,18 @@ class DeviceConnection(
      */
     fun send(packet: Packet): Boolean {
         if (isClosed.get()) return false
+        if (!canSend(packet.type)) {
+            activity.record(packet.type, true, false)
+            return false
+        }
         val result = sendChannel.trySend(packet)
         return result.isSuccess
     }
+
+    internal fun allows(type: String, sending: Boolean): Boolean =
+        !isClosed.get() && state.value is ConnectionState.Paired && authorize(this, type, sending)
+
+    private fun canSend(type: String) = FeatureAccess.transport(type) || allows(type, sending = true)
 
     private fun startReader() {
         readerJob = scope.launch(Dispatchers.IO) {
@@ -155,7 +192,9 @@ class DeviceConnection(
             try {
                 for (packet in sendChannel) {
                     if (isClosed.get()) break
-                    framer.writePacket(packet)
+                    val allowed = canSend(packet.type)
+                    if (allowed) framer.writePacket(packet)
+                    activity.record(packet.type, true, allowed)
                 }
             } catch (e: Exception) {
                 closeInternal("Writer error: ${e.message}")
@@ -198,7 +237,7 @@ class DeviceConnection(
         return rateWindow.size > Packet.MAX_PACKETS_PER_SECOND
     }
 
-    fun close(reason: String? = null) {
+    override fun close(reason: String?) {
         closeInternal(reason ?: "Explicit close requested")
     }
 
@@ -207,6 +246,7 @@ class DeviceConnection(
             Logger.i("DeviceConnection", "Closing connection ($reason) with $remoteDeviceId")
             _state.value = ConnectionState.Disconnected(reason)
 
+            activity.clear()
             sendChannel.close()
             heartbeatJob?.cancel()
             readerJob?.cancel()

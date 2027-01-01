@@ -4,6 +4,7 @@ using System.Drawing;
 using System.Linq;
 using System.Windows.Forms;
 using LinkDeck.Core.Plugins;
+using LinkDeck.Core.Protocol;
 
 namespace LinkDeck.App.Forms
 {
@@ -11,7 +12,7 @@ namespace LinkDeck.App.Forms
     public sealed class PhoneDataForm : Form
     {
         private readonly PhonePlugin _phonePlugin;
-        private readonly string _deviceId;
+        private readonly DeviceConnection _source;
         private readonly ListView _calls = new() { Dock = DockStyle.Fill, View = View.Details, FullRowSelect = true, GridLines = true };
         private readonly ListBox _conversations = new() { Dock = DockStyle.Fill, IntegralHeight = false };
         private readonly ListBox _messages = new() { Dock = DockStyle.Fill, IntegralHeight = false };
@@ -19,10 +20,10 @@ namespace LinkDeck.App.Forms
         private readonly TextBox _messageText = new() { Multiline = true, Height = 54, Width = 420, ScrollBars = ScrollBars.Vertical };
         private readonly Label _status = new() { AutoSize = true, ForeColor = SystemColors.GrayText, Padding = new Padding(8, 8, 0, 0) };
 
-        public PhoneDataForm(PhonePlugin phonePlugin, string deviceId, string deviceName)
+        public PhoneDataForm(PhonePlugin phonePlugin, DeviceConnection source, string deviceName)
         {
             _phonePlugin = phonePlugin ?? throw new ArgumentNullException(nameof(phonePlugin));
-            _deviceId = deviceId ?? throw new ArgumentNullException(nameof(deviceId));
+            _source = source;
             Text = $"LinkDeck — Phone data: {deviceName}";
             StartPosition = FormStartPosition.CenterScreen;
             MinimumSize = new Size(780, 480);
@@ -53,7 +54,7 @@ namespace LinkDeck.App.Forms
 
             var callsPanel = new Panel { Dock = DockStyle.Fill, Padding = new Padding(10) };
             var refreshCalls = new Button { Text = "Refresh call history", AutoSize = true };
-            refreshCalls.Click += (_, _) => _phonePlugin.RequestCallLogList(_deviceId);
+            refreshCalls.Click += (_, _) => _phonePlugin.RequestCallLogList(_source);
             var callsToolbar = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 40, FlowDirection = FlowDirection.LeftToRight };
             callsToolbar.Controls.Add(refreshCalls);
             callsToolbar.Controls.Add(_status);
@@ -106,12 +107,13 @@ namespace LinkDeck.App.Forms
         private void RefreshPhoneData()
         {
             _status.Text = "Loading phone data…";
-            _phonePlugin.RequestCallLogList(_deviceId);
-            _phonePlugin.RequestSmsList(_deviceId);
+            _phonePlugin.RequestCallLogList(_source);
+            _phonePlugin.RequestSmsList(_source);
         }
 
-        private void OnCallLogUpdated(List<PhoneCallRecord> calls) => PostToUi(() =>
+        private void OnCallLogUpdated(DeviceConnection source, List<PhoneCallRecord> calls) => PostToUi(() =>
         {
+            if (!ReferenceEquals(source, _source) || !PhonePlugin.CanReceive(source)) return;
             _calls.BeginUpdate();
             _calls.Items.Clear();
             foreach (var call in calls)
@@ -131,8 +133,9 @@ namespace LinkDeck.App.Forms
             _status.Text = $"{calls.Count} calls received";
         });
 
-        private void OnSmsListUpdated(List<SmsConversation> conversations) => PostToUi(() =>
+        private void OnSmsListUpdated(DeviceConnection source, List<SmsConversation> conversations) => PostToUi(() =>
         {
+            if (!ReferenceEquals(source, _source) || !PhonePlugin.CanReceive(source)) return;
             var selectedNumber = (_conversations.SelectedItem as SmsConversation)?.Number;
             _conversations.DataSource = null;
             _conversations.DataSource = conversations;
@@ -171,13 +174,18 @@ namespace LinkDeck.App.Forms
                 MessageBox.Show(this, "Enter a phone number and message first.", "Send SMS", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
-            _phonePlugin.SendSms(_deviceId, number, text);
+            if (!_phonePlugin.SendSms(_source, number, text))
+            {
+                _status.Text = "SMS not sent. Check the connection and phone permissions.";
+                return;
+            }
             _messageText.Clear();
             _status.Text = "SMS send request sent to the phone…";
         }
 
-        private void OnPhoneDataRequestFailed(string dataType, string reason) => PostToUi(() =>
+        private void OnPhoneDataRequestFailed(DeviceConnection source, string dataType, string reason) => PostToUi(() =>
         {
+            if (!ReferenceEquals(source, _source) || !PhonePlugin.CanReceive(source)) return;
             _status.Text = $"Could not load {dataType.ToLowerInvariant()} ({reason})";
             if (reason == "error_permission_denied")
             {
@@ -187,8 +195,9 @@ namespace LinkDeck.App.Forms
             }
         });
 
-        private void OnSmsStatusReceived(string number, string status) => PostToUi(() =>
+        private void OnSmsStatusReceived(DeviceConnection source, string number, string status) => PostToUi(() =>
         {
+            if (!ReferenceEquals(source, _source) || !PhonePlugin.CanReceive(source)) return;
             _status.Text = status == "sent" ? $"SMS sent to {number}" : $"SMS status: {status}";
             if (status != "sent")
                 MessageBox.Show(this, $"The phone could not send the SMS ({status}).", "SMS status", MessageBoxButtons.OK, MessageBoxIcon.Warning);

@@ -25,22 +25,13 @@ namespace LinkDeck.Core.Plugins
         public string Name => "phone";
         public string PacketTypePrefix => "linkdeck.phone.";
 
-        private readonly ConnectionManager _connectionManager;
+        public event Action<DeviceConnection, ActiveCall>? IncomingCallChanged;
+        public event Action<DeviceConnection, List<SmsConversation>>? SmsListUpdated;
+        public event Action<DeviceConnection, List<PhoneCallRecord>>? CallLogUpdated;
+        public event Action<DeviceConnection, string, string>? PhoneDataRequestFailed;
+        public event Action<DeviceConnection, string, string>? SmsStatusReceived; // number, status
 
-        public ActiveCall? CurrentCall { get; private set; }
-        public List<SmsConversation> Conversations { get; private set; } = new();
-        public List<PhoneCallRecord> CallHistory { get; private set; } = new();
-
-        public event Action<ActiveCall>? IncomingCallChanged;
-        public event Action<List<SmsConversation>>? SmsListUpdated;
-        public event Action<List<PhoneCallRecord>>? CallLogUpdated;
-        public event Action<string, string>? PhoneDataRequestFailed;
-        public event Action<string, string>? SmsStatusReceived; // number, status
-
-        public PhonePlugin(ConnectionManager connectionManager)
-        {
-            _connectionManager = connectionManager ?? throw new ArgumentNullException(nameof(connectionManager));
-        }
+        public static bool CanReceive(DeviceConnection source) => source.Allows(PacketTypes.PhoneCall, false);
 
         public Task InitializeAsync() => Task.CompletedTask;
 
@@ -49,57 +40,44 @@ namespace LinkDeck.Core.Plugins
             switch (packet.Type)
             {
                 case PacketTypes.PhoneCall:
-                    HandleCallEvent(packet);
+                    HandleCallEvent(connection, packet);
                     break;
 
                 case PacketTypes.PhoneSmsList:
-                    HandleSmsList(packet);
+                    HandleSmsList(connection, packet);
                     break;
 
                 case PacketTypes.PhoneCallLogList:
-                    HandleCallLogList(packet);
+                    HandleCallLogList(connection, packet);
                     break;
 
                 case PacketTypes.PhoneSmsSent:
-                    HandleSmsSentStatus(packet);
+                    HandleSmsSentStatus(connection, packet);
                     break;
             }
 
             return Task.CompletedTask;
         }
 
-        private void HandleCallEvent(Packet packet)
+        private void HandleCallEvent(DeviceConnection connection, Packet packet)
         {
             var body = packet.Body;
             string evt = body.TryGetProperty("event", out var eP) ? eP.GetString()?.ToLowerInvariant() ?? "" : "";
             string number = body.TryGetProperty("number", out var numP) ? numP.GetString() ?? "" : "";
             string name = body.TryGetProperty("name", out var nameP) ? nameP.GetString() ?? number : number;
 
-            if (evt == "ringing")
-            {
-                CurrentCall = new ActiveCall(number, name, "ringing", DateTime.Now);
-                FileLogger.Info("PhonePlugin", $"Incoming call ringing: {name} ({number})");
-                IncomingCallChanged?.Invoke(CurrentCall);
-            }
-            else if (evt == "ended" || evt == "answered")
-            {
-                CurrentCall = new ActiveCall(number, name, evt, DateTime.Now);
-                IncomingCallChanged?.Invoke(CurrentCall);
-                if (evt == "ended")
-                {
-                    CurrentCall = null;
-                }
-            }
+            if (evt is "ringing" or "ended" or "answered")
+                IncomingCallChanged?.Invoke(connection, new ActiveCall(number, name, evt, DateTime.Now));
         }
 
-        private void HandleSmsList(Packet packet)
+        private void HandleSmsList(DeviceConnection connection, Packet packet)
         {
             try
             {
                 if (packet.Body.TryGetProperty("status", out var statusElement) &&
                     statusElement.GetString() is { Length: > 0 } status && status != "ok")
                 {
-                    PhoneDataRequestFailed?.Invoke("Messages", status);
+                    PhoneDataRequestFailed?.Invoke(connection, "Messages", status);
                     return;
                 }
 
@@ -127,8 +105,7 @@ namespace LinkDeck.Core.Plugins
                     }
                 }
 
-                Conversations = convos;
-                SmsListUpdated?.Invoke(convos);
+                SmsListUpdated?.Invoke(connection, convos);
             }
             catch (Exception ex)
             {
@@ -136,14 +113,14 @@ namespace LinkDeck.Core.Plugins
             }
         }
 
-        private void HandleCallLogList(Packet packet)
+        private void HandleCallLogList(DeviceConnection connection, Packet packet)
         {
             try
             {
                 if (packet.Body.TryGetProperty("status", out var statusElement) &&
                     statusElement.GetString() is { Length: > 0 } status && status != "ok")
                 {
-                    PhoneDataRequestFailed?.Invoke("Call history", status);
+                    PhoneDataRequestFailed?.Invoke(connection, "Call history", status);
                     return;
                 }
 
@@ -161,8 +138,7 @@ namespace LinkDeck.Core.Plugins
                     }
                 }
 
-                CallHistory = calls;
-                CallLogUpdated?.Invoke(calls);
+                CallLogUpdated?.Invoke(connection, calls);
             }
             catch (Exception ex)
             {
@@ -170,44 +146,41 @@ namespace LinkDeck.Core.Plugins
             }
         }
 
-        private void HandleSmsSentStatus(Packet packet)
+        private void HandleSmsSentStatus(DeviceConnection connection, Packet packet)
         {
             string number = packet.Body.TryGetProperty("number", out var nP) ? nP.GetString() ?? "" : "";
             string status = packet.Body.TryGetProperty("status", out var sP) ? sP.GetString() ?? "" : "";
-            SmsStatusReceived?.Invoke(number, status);
+            SmsStatusReceived?.Invoke(connection, number, status);
         }
 
         // --- Outgoing Commands from PC to Phone ---
 
-        public void MuteCallRinger(string deviceId)
+        public void MuteCallRinger(DeviceConnection connection)
         {
             var body = JsonSerializer.SerializeToElement(new { action = "mute" });
-            _connectionManager.Send(deviceId, new Packet { Type = PacketTypes.PhoneCallAction, Body = body });
-            FileLogger.Info("PhonePlugin", "Sent mute ringer command to phone");
+            connection.Send(new Packet { Type = PacketTypes.PhoneCallAction, Body = body });
         }
 
-        public void RejectCall(string deviceId)
+        public void RejectCall(DeviceConnection connection)
         {
             var body = JsonSerializer.SerializeToElement(new { action = "reject" });
-            _connectionManager.Send(deviceId, new Packet { Type = PacketTypes.PhoneCallAction, Body = body });
-            FileLogger.Info("PhonePlugin", "Sent reject call command to phone");
+            connection.Send(new Packet { Type = PacketTypes.PhoneCallAction, Body = body });
         }
 
-        public void RequestSmsList(string deviceId)
+        public void RequestSmsList(DeviceConnection connection)
         {
-            _connectionManager.Send(deviceId, new Packet { Type = PacketTypes.PhoneSmsList, Body = JsonSerializer.SerializeToElement(new { }) });
+            connection.Send(new Packet { Type = PacketTypes.PhoneSmsList, Body = JsonSerializer.SerializeToElement(new { }) });
         }
 
-        public void RequestCallLogList(string deviceId)
+        public void RequestCallLogList(DeviceConnection connection)
         {
-            _connectionManager.Send(deviceId, new Packet { Type = PacketTypes.PhoneCallLogList, Body = JsonSerializer.SerializeToElement(new { }) });
+            connection.Send(new Packet { Type = PacketTypes.PhoneCallLogList, Body = JsonSerializer.SerializeToElement(new { }) });
         }
 
-        public void SendSms(string deviceId, string recipientNumber, string text)
+        public bool SendSms(DeviceConnection connection, string recipientNumber, string text)
         {
             var body = JsonSerializer.SerializeToElement(new { number = recipientNumber, text });
-            _connectionManager.Send(deviceId, new Packet { Type = PacketTypes.PhoneSmsSend, Body = body });
-            FileLogger.Info("PhonePlugin", $"Sent SMS to {recipientNumber} via phone");
+            return connection.Send(new Packet { Type = PacketTypes.PhoneSmsSend, Body = body });
         }
 
         public Task ShutdownAsync() => Task.CompletedTask;

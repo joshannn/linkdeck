@@ -28,14 +28,14 @@ namespace LinkDeck.Core.Plugins
         private const int StreamPortMax = 17260;
         private const int MaxFrameBytes = 512 * 1024;
         private readonly TlsManager _tlsManager;
-        private readonly ConcurrentDictionary<string, ScreenSession> _sessions = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<DeviceConnection, ScreenSession> _sessions = new();
 
         public string Name => "screen";
         public string PacketTypePrefix => "linkdeck.screen.";
 
         public event Action<DeviceConnection, string, int, int, int>? IncomingShareRequested;
         public event Action<DeviceConnection, Bitmap, int, int>? FrameReceived;
-        public event Action<string>? ShareStopped;
+        public event Action<DeviceConnection>? ShareStopped;
 
         public ScreenSharePlugin(TlsManager tlsManager)
         {
@@ -44,8 +44,26 @@ namespace LinkDeck.Core.Plugins
 
         public Task InitializeAsync() => Task.CompletedTask;
 
+        public static bool CanShare(DeviceConnection connection) =>
+            connection.Allows(PacketTypes.ScreenShareRequest, false) && connection.Allows(PacketTypes.ScreenShareAccept, true);
+
+        private bool Live(ScreenSession session) =>
+            _sessions.TryGetValue(session.Connection, out var current) && ReferenceEquals(current, session) &&
+            !session.Token.IsCancellationRequested && CanShare(session.Connection);
+
+        private async Task WatchAccessAsync(ScreenSession session)
+        {
+            try
+            {
+                while (Live(session)) await Task.Delay(250, session.Token).ConfigureAwait(false);
+                StopSession(session, false);
+            }
+            catch (OperationCanceledException) { }
+        }
+
         public Task HandlePacketAsync(DeviceConnection connection, Packet packet)
         {
+            if (!CanShare(connection)) return Task.CompletedTask;
             switch (packet.Type)
             {
                 case PacketTypes.ScreenShareRequest:
@@ -61,15 +79,15 @@ namespace LinkDeck.Core.Plugins
                     break;
 
                 case PacketTypes.ScreenShareControl:
-                    if (connection.RemoteDeviceId is string controlDevice && _sessions.TryGetValue(controlDevice, out var controlSession))
+                    if (_sessions.TryGetValue(connection, out var controlSession) && Live(controlSession))
                     {
                         controlSession.PeerAllowsInput = ReadBool(packet.Body, "allowRemoteInput");
-                        FileLogger.Info("ScreenShare", $"Peer input permission for {controlDevice}: {controlSession.PeerAllowsInput}");
+                        FileLogger.Info("ScreenShare", $"Peer input permission for {connection.RemoteDeviceId}: {controlSession.PeerAllowsInput}");
                     }
                     break;
 
                 case PacketTypes.ScreenShareInput:
-                    if (connection.RemoteDeviceId is string inputDevice && _sessions.TryGetValue(inputDevice, out var inputSession))
+                    if (_sessions.TryGetValue(connection, out var inputSession) && inputSession.Listener == null && Live(inputSession))
                     {
                         HandleRemoteInput(inputSession, packet.Body);
                     }
@@ -77,8 +95,7 @@ namespace LinkDeck.Core.Plugins
 
                 case PacketTypes.ScreenShareStop:
                 case PacketTypes.ScreenShareReject:
-                    if (connection.RemoteDeviceId is string stoppedDevice)
-                        StopShare(stoppedDevice, notifyPeer: false);
+                    StopShare(connection, notifyPeer: false);
                     break;
             }
 
@@ -88,16 +105,17 @@ namespace LinkDeck.Core.Plugins
         /// <summary>Approve a phone-to-PC screen share, start its TLS frame listener, and show its viewer.</summary>
         public (int Port, int SourceWidth, int SourceHeight) AcceptPhoneShare(DeviceConnection connection, int sourceWidth, int sourceHeight)
         {
-            var deviceId = connection.RemoteDeviceId ?? throw new InvalidOperationException("Peer identity is not available");
-            StopShare(deviceId, notifyPeer: false);
+            if (!CanShare(connection)) throw new InvalidOperationException("Screen permissions or connection changed");
+            StopShare(connection, notifyPeer: false);
             var listener = CreateListener(out var port);
             var session = new ScreenSession(connection, listener, sourceWidth, sourceHeight)
             {
                 LocalAllowsInput = false
             };
-            _sessions[deviceId] = session;
+            _sessions[connection] = session;
+            _ = WatchAccessAsync(session);
 
-            connection.Send(new Packet
+            if (!connection.Send(new Packet
             {
                 Type = PacketTypes.ScreenShareAccept,
                 Body = JsonSerializer.SerializeToElement(new
@@ -108,7 +126,11 @@ namespace LinkDeck.Core.Plugins
                     sourceWidth,
                     sourceHeight
                 })
-            });
+            }))
+            {
+                StopSession(session, false);
+                throw new IOException("Could not deliver screen approval");
+            }
 
             _ = ReceivePhoneFramesAsync(session);
             FileLogger.Info("ScreenShare", $"Accepted screen share from {connection.RemoteDeviceName} on port {port}");
@@ -121,16 +143,17 @@ namespace LinkDeck.Core.Plugins
             if (phonePort is < StreamPortMin or > StreamPortMax)
                 throw new ArgumentOutOfRangeException(nameof(phonePort), "Peer supplied a screen-stream port outside the LinkDeck range");
 
-            var deviceId = connection.RemoteDeviceId ?? throw new InvalidOperationException("Peer identity is not available");
-            StopShare(deviceId, notifyPeer: false);
+            if (!CanShare(connection)) throw new InvalidOperationException("Screen permissions or connection changed");
+            StopShare(connection, notifyPeer: false);
             var bounds = Screen.PrimaryScreen?.Bounds ?? new Rectangle(0, 0, 1280, 720);
             var session = new ScreenSession(connection, null, bounds.Width, bounds.Height)
             {
                 LocalAllowsInput = allowPhoneInput
             };
-            _sessions[deviceId] = session;
+            _sessions[connection] = session;
+            _ = WatchAccessAsync(session);
 
-            connection.Send(new Packet
+            if (!connection.Send(new Packet
             {
                 Type = PacketTypes.ScreenShareAccept,
                 Body = JsonSerializer.SerializeToElement(new
@@ -140,7 +163,11 @@ namespace LinkDeck.Core.Plugins
                     sourceWidth = bounds.Width,
                     sourceHeight = bounds.Height
                 })
-            });
+            }))
+            {
+                StopSession(session, false);
+                throw new IOException("Could not deliver screen approval");
+            }
             _ = SendDesktopFramesAsync(session, phonePort);
             FileLogger.Info("ScreenShare", $"Approved PC desktop share to {connection.RemoteDeviceName}");
         }
@@ -154,9 +181,9 @@ namespace LinkDeck.Core.Plugins
             });
         }
 
-        public void SetLocalInputPermission(string deviceId, bool enabled)
+        public void SetLocalInputPermission(DeviceConnection connection, bool enabled)
         {
-            if (!_sessions.TryGetValue(deviceId, out var session)) return;
+            if (!_sessions.TryGetValue(connection, out var session) || !Live(session) || session.Listener == null) return;
             session.LocalAllowsInput = enabled;
             session.Connection.Send(new Packet
             {
@@ -165,9 +192,9 @@ namespace LinkDeck.Core.Plugins
             });
         }
 
-        public void SendGesture(string deviceId, PointF[] normalizedPoints)
+        public void SendGesture(DeviceConnection connection, PointF[] normalizedPoints)
         {
-            if (!_sessions.TryGetValue(deviceId, out var session) || !CanSendInput(session) || normalizedPoints.Length == 0) return;
+            if (!_sessions.TryGetValue(connection, out var session) || !Live(session) || session.Listener == null || !CanSendInput(session) || normalizedPoints.Length == 0) return;
             var points = normalizedPoints.Take(80).Select(p => new { x = Math.Clamp(p.X, 0f, 1f), y = Math.Clamp(p.Y, 0f, 1f) }).ToArray();
             session.Connection.Send(new Packet
             {
@@ -176,9 +203,9 @@ namespace LinkDeck.Core.Plugins
             });
         }
 
-        public void SendText(string deviceId, string text)
+        public void SendText(DeviceConnection connection, string text)
         {
-            if (!_sessions.TryGetValue(deviceId, out var session) || !CanSendInput(session) || string.IsNullOrEmpty(text)) return;
+            if (!_sessions.TryGetValue(connection, out var session) || !Live(session) || session.Listener == null || !CanSendInput(session) || string.IsNullOrEmpty(text)) return;
             session.Connection.Send(new Packet
             {
                 Type = PacketTypes.ScreenShareInput,
@@ -186,9 +213,9 @@ namespace LinkDeck.Core.Plugins
             });
         }
 
-        public void SendKey(string deviceId, string key)
+        public void SendKey(DeviceConnection connection, string key)
         {
-            if (!_sessions.TryGetValue(deviceId, out var session) || !CanSendInput(session) || string.IsNullOrWhiteSpace(key)) return;
+            if (!_sessions.TryGetValue(connection, out var session) || !Live(session) || session.Listener == null || !CanSendInput(session) || string.IsNullOrWhiteSpace(key)) return;
             session.Connection.Send(new Packet
             {
                 Type = PacketTypes.ScreenShareInput,
@@ -196,14 +223,19 @@ namespace LinkDeck.Core.Plugins
             });
         }
 
-        public void StopShare(string deviceId, bool notifyPeer = true)
+        public void StopShare(DeviceConnection connection, bool notifyPeer = true)
         {
-            if (!_sessions.TryRemove(deviceId, out var session)) return;
+            if (_sessions.TryGetValue(connection, out var session)) StopSession(session, notifyPeer);
+        }
+
+        private void StopSession(ScreenSession session, bool notifyPeer)
+        {
+            if (!_sessions.TryRemove(new(session.Connection, session))) return;
             session.Cancel();
             if (notifyPeer)
                 session.Connection.Send(new Packet { Type = PacketTypes.ScreenShareStop });
-            ShareStopped?.Invoke(deviceId);
-            FileLogger.Info("ScreenShare", $"Stopped screen share with {deviceId}");
+            ShareStopped?.Invoke(session.Connection);
+            FileLogger.Info("ScreenShare", $"Stopped screen share with {session.Connection.RemoteDeviceId}");
         }
 
         private async Task SendDesktopFramesAsync(ScreenSession session, int phonePort)
@@ -217,10 +249,10 @@ namespace LinkDeck.Core.Plugins
                 using var ssl = _tlsManager.CreateSslStream(tcp.GetStream(), false, session.Connection.RemoteFingerprint);
                 await _tlsManager.AuthenticateAsClientAsync(ssl, host, session.Token).ConfigureAwait(false);
 
-                while (!session.Token.IsCancellationRequested)
+                while (Live(session))
                 {
                     var frame = CaptureDesktopFrame();
-                    if (frame != null)
+                    if (frame != null && Live(session))
                     {
                         await WriteFrameAsync(ssl, frame.Value.Jpeg, frame.Value.Width, frame.Value.Height, session.Token).ConfigureAwait(false);
                         session.SourceWidth = frame.Value.SourceWidth;
@@ -233,7 +265,7 @@ namespace LinkDeck.Core.Plugins
             catch (Exception ex)
             {
                 FileLogger.Warning("ScreenShare", $"PC screen stream ended: {ex.Message}");
-                if (session.Connection.RemoteDeviceId is string id) StopShare(id);
+                StopSession(session, Live(session));
             }
         }
 
@@ -244,9 +276,10 @@ namespace LinkDeck.Core.Plugins
                 using var tcp = await session.Listener!.AcceptTcpClientAsync(session.Token).ConfigureAwait(false);
                 using var ssl = _tlsManager.CreateSslStream(tcp.GetStream(), false, session.Connection.RemoteFingerprint);
                 await _tlsManager.AuthenticateAsServerAsync(ssl, session.Token).ConfigureAwait(false);
-                while (!session.Token.IsCancellationRequested)
+                while (Live(session))
                 {
                     var frame = await ReadFrameAsync(ssl, session.Token).ConfigureAwait(false);
+                    if (!Live(session)) return;
                     using var stream = new MemoryStream(frame.Jpeg, writable: false);
                     using var decoded = Image.FromStream(stream);
                     var ownedBitmap = new Bitmap(decoded);
@@ -258,7 +291,7 @@ namespace LinkDeck.Core.Plugins
             catch (Exception ex)
             {
                 FileLogger.Warning("ScreenShare", $"Phone screen stream ended: {ex.Message}");
-                if (session.Connection.RemoteDeviceId is string id) StopShare(id);
+                StopSession(session, Live(session));
             }
         }
 
@@ -340,7 +373,7 @@ namespace LinkDeck.Core.Plugins
             return (jpeg, width, height);
         }
 
-        private static void HandleRemoteInput(ScreenSession session, JsonElement body)
+        private void HandleRemoteInput(ScreenSession session, JsonElement body)
         {
             if (!CanSendInput(session) || !TryGetString(body, "action", out var action)) return;
             if (action == "text")
@@ -365,12 +398,16 @@ namespace LinkDeck.Core.Plugins
             if (coords.Length == 0) return;
             InputSimulator.SetCursorPosition(coords[0].X, coords[0].Y);
             InputSimulator.MouseDown();
-            foreach (var point in coords.Skip(1))
+            try
             {
-                InputSimulator.SetCursorPosition(point.X, point.Y);
-                Thread.Sleep(8);
+                foreach (var point in coords.Skip(1))
+                {
+                    if (!Live(session) || !CanSendInput(session) || !session.Connection.Allows(PacketTypes.ScreenShareInput, false)) break;
+                    InputSimulator.SetCursorPosition(point.X, point.Y);
+                    Thread.Sleep(8);
+                }
             }
-            InputSimulator.MouseUp();
+            finally { InputSimulator.MouseUp(); }
         }
 
         private static bool CanSendInput(ScreenSession session) => session.LocalAllowsInput && session.PeerAllowsInput;
@@ -385,7 +422,7 @@ namespace LinkDeck.Core.Plugins
 
         public Task ShutdownAsync()
         {
-            foreach (var deviceId in _sessions.Keys.ToArray()) StopShare(deviceId, notifyPeer: false);
+            foreach (var session in _sessions.Values.ToArray()) StopSession(session, false);
             return Task.CompletedTask;
         }
 

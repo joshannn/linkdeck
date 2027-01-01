@@ -284,10 +284,6 @@ class LinkDeckService : Service() {
                 stopSelf()
                 return START_NOT_STICKY
             }
-            ACTION_SEND_CLIPBOARD -> {
-                val clipPlugin = pluginManager.getPlugin("clipboard") as? ClipboardPlugin
-                clipPlugin?.sendCurrentClipboard(activeTargetDeviceId)
-            }
         }
         return START_STICKY
     }
@@ -353,10 +349,11 @@ class LinkDeckService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0)
         )
 
-        val sendClipIntent = Intent(this, LinkDeckService::class.java).apply {
+        val sendClipIntent = Intent(this, MainActivity::class.java).apply {
             action = ACTION_SEND_CLIPBOARD
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         }
-        val sendClipPendingIntent = PendingIntent.getService(
+        val sendClipPendingIntent = PendingIntent.getActivity(
             this, 1, sendClipIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0)
         )

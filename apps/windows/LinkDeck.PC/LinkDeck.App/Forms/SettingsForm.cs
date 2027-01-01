@@ -22,6 +22,7 @@ namespace LinkDeck.App.Forms
         private readonly DeviceStore _deviceStore;
         private readonly ConnectionManager _connectionManager;
         private readonly PingPlugin _pingPlugin;
+        private readonly DiscoveryManager _discovery;
         private readonly PluginManager _pluginManager;
 
         private static readonly string[] AllPluginNames = new[]
@@ -36,7 +37,8 @@ namespace LinkDeck.App.Forms
             DeviceStore deviceStore,
             ConnectionManager connectionManager,
             PingPlugin pingPlugin,
-            PluginManager pluginManager)
+            PluginManager pluginManager,
+            DiscoveryManager discovery)
         {
             InitializeComponent();
 
@@ -46,6 +48,7 @@ namespace LinkDeck.App.Forms
             _pingPlugin = pingPlugin ?? throw new ArgumentNullException(nameof(pingPlugin));
             _pluginManager = pluginManager ?? throw new ArgumentNullException(nameof(pluginManager));
 
+            _discovery = discovery;
             InitializeDevicesListView();
             InitializeCommandsListView();
             lvDevices.DoubleClick += (s, e) => EditSelectedDevice();
@@ -58,12 +61,22 @@ namespace LinkDeck.App.Forms
             LoadFirewallStatus();
 
             _deviceStore.DevicesChanged += OnDevicesChanged;
+            _connectionManager.DeviceConnected += OnConnected;
+            _connectionManager.DeviceDisconnected += OnDisconnected;
             _pingPlugin.PingCompleted += OnPingCompleted;
             FileLogger.LogAppended += OnLogAppended;
         }
 
         private void InitializeDevicesListView()
         {
+            tabDevices.Text = "Devices & privacy";
+            lvDevices.HideSelection = false;
+            var privacy = new Button { Text = "Privacy center", Enabled = false, UseVisualStyleBackColor = true };
+            privacy.SetBounds(btnPing.Right + 10, btnPing.Top, btnPing.Width + 30, btnPing.Height);
+            privacy.Click += (_, _) => EditSelectedDevice();
+            lvDevices.SelectedIndexChanged += (_, _) => privacy.Enabled = lvDevices.SelectedItems.Count == 1;
+            tabDevices.Controls.Add(privacy);
+            btnUnpair.Text = "Forget device";
             lvDevices.Columns.Add("Device Name", 140);
             lvDevices.Columns.Add("Status", 90);
             lvDevices.Columns.Add("Device ID", 180);
@@ -158,7 +171,7 @@ namespace LinkDeck.App.Forms
             var dev = _deviceStore.Get(devId);
             if (dev != null)
             {
-                using var df = new DeviceForm(_deviceStore, dev);
+                using var df = new DeviceForm(_deviceStore, dev, _connectionManager, _discovery, _appSettings);
                 if (df.ShowDialog(this) == DialogResult.OK)
                 {
                     LoadDevices();
@@ -168,6 +181,7 @@ namespace LinkDeck.App.Forms
 
         private void LoadDevices()
         {
+            var selected = lvDevices.SelectedItems.Count == 1 ? lvDevices.SelectedItems[0].Tag as string : null;
             lvDevices.Items.Clear();
             var active = _connectionManager.GetActiveConnections();
 
@@ -175,18 +189,23 @@ namespace LinkDeck.App.Forms
             {
                 bool isOnline = active.ContainsKey(d.DeviceId);
                 var item = new ListViewItem(d.DeviceName);
-                item.SubItems.Add(isOnline ? "Connected" : "Offline");
+                item.SubItems.Add(d.ConnectionPaused ? "Paused" : isOnline ? "Connected" : "Offline");
                 item.SubItems.Add(d.DeviceId);
                 item.SubItems.Add(DateTimeOffset.FromUnixTimeMilliseconds(d.LastSeen).ToLocalTime().ToString("yyyy-MM-dd HH:mm"));
                 item.Tag = d.DeviceId;
                 lvDevices.Items.Add(item);
+                item.Selected = selected == d.DeviceId;
             }
         }
 
+        private void OnConnected(DeviceConnection _) => OnDevicesChanged();
+        private void OnDisconnected(DeviceConnection _, string reason) => OnDevicesChanged();
+
         private void OnDevicesChanged()
         {
-            if (InvokeRequired) BeginInvoke(new Action(LoadDevices));
-            else LoadDevices();
+            if (IsDisposed || !IsHandleCreated) return;
+            try { BeginInvoke(new Action(() => { if (!IsDisposed) LoadDevices(); })); }
+            catch (InvalidOperationException) { }
         }
 
         private void btnUnpair_Click(object? sender, EventArgs e)
@@ -196,17 +215,7 @@ namespace LinkDeck.App.Forms
             if (string.IsNullOrEmpty(devId)) return;
 
             var dev = _deviceStore.Get(devId);
-            var confirm = MessageBox.Show(this, $"Are you sure you want to unpair '{dev?.DeviceName ?? devId}'?", "Unpair Device", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
-            if (confirm == DialogResult.Yes)
-            {
-                _deviceStore.RemoveDevice(devId);
-                if (_connectionManager.GetActiveConnections().TryGetValue(devId, out var conn))
-                {
-                    conn.Send(Packet.PairUnpair());
-                    conn.Close("Unpaired by user");
-                }
-                LoadDevices();
-            }
+            if (dev != null && DeviceForm.ConfirmForget(this, _connectionManager, dev)) LoadDevices();
         }
 
         private void btnPing_Click(object? sender, EventArgs e)
@@ -430,6 +439,8 @@ namespace LinkDeck.App.Forms
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
             _deviceStore.DevicesChanged -= OnDevicesChanged;
+            _connectionManager.DeviceConnected -= OnConnected;
+            _connectionManager.DeviceDisconnected -= OnDisconnected;
             _pingPlugin.PingCompleted -= OnPingCompleted;
             FileLogger.LogAppended -= OnLogAppended;
             base.OnFormClosing(e);

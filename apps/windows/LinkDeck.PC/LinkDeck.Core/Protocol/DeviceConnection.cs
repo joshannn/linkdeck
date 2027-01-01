@@ -23,7 +23,7 @@ namespace LinkDeck.Core.Protocol
     /// Represents an active, authenticated bidirectional TLS connection with a single device.
     /// Manages async reader/writer channels, rate limiting, and 10s ping/25s timeout heartbeat.
     /// </summary>
-    public class DeviceConnection : IDisposable
+    public class DeviceConnection : IDisposable, IPairingPeer
     {
         private readonly TcpClient _tcpClient;
         private readonly SslStream _sslStream;
@@ -42,6 +42,8 @@ namespace LinkDeck.Core.Protocol
         private readonly ConcurrentQueue<long> _rateWindow = new();
         private int _isDisposed = 0;
 
+        public SessionActivity Activity { get; } = new();
+        public System.Collections.Generic.IReadOnlySet<string>? Capabilities { get; internal set; }
         public string? RemoteDeviceId { get; private set; }
         public string? RemoteDeviceName { get; private set; }
         public string? RemoteFingerprint { get; }
@@ -55,11 +57,14 @@ namespace LinkDeck.Core.Protocol
         public event Action<DeviceConnection, Packet>? PacketReceived;
         public event Action<DeviceConnection, string>? Disconnected;
 
-        public DeviceConnection(TcpClient tcpClient, SslStream sslStream, bool isIncoming)
+        private readonly Func<DeviceConnection, string, bool, bool> _authorize;
+        internal DeviceConnection(TcpClient tcpClient, SslStream sslStream, bool isIncoming,
+            Func<DeviceConnection, string, bool, bool> authorize)
         {
             _tcpClient = tcpClient ?? throw new ArgumentNullException(nameof(tcpClient));
             _sslStream = sslStream ?? throw new ArgumentNullException(nameof(sslStream));
             IsIncoming = isIncoming;
+            _authorize = authorize;
             _framer = new PacketFramer(_sslStream);
 
             RemoteFingerprint = TlsManager.GetRemoteCertificateFingerprint(sslStream);
@@ -95,8 +100,18 @@ namespace LinkDeck.Core.Protocol
         public bool Send(Packet packet)
         {
             if (_isDisposed == 1 || State == DeviceConnectionState.Disconnected) return false;
+            if (!CanSend(packet.Type))
+            {
+                Activity.Record(packet.Type, true, false);
+                return false;
+            }
             return _sendChannel.Writer.TryWrite(packet);
         }
+
+        internal bool Allows(string type, bool sending) => _isDisposed == 0 &&
+            State == DeviceConnectionState.Paired && _authorize(this, type, sending);
+
+        private bool CanSend(string type) => FeatureAccess.Transport(type) || Allows(type, sending: true);
 
         private async Task ReaderLoopAsync()
         {
@@ -165,7 +180,9 @@ namespace LinkDeck.Core.Protocol
                 {
                     while (_sendChannel.Reader.TryRead(out var packet))
                     {
-                        await _framer.WritePacketAsync(packet, _cts.Token).ConfigureAwait(false);
+                        bool allowed = CanSend(packet.Type);
+                        if (allowed) await _framer.WritePacketAsync(packet, _cts.Token).ConfigureAwait(false);
+                        Activity.Record(packet.Type, true, allowed);
                     }
                 }
             }
@@ -221,6 +238,7 @@ namespace LinkDeck.Core.Protocol
             if (Interlocked.CompareExchange(ref _isDisposed, 1, 0) == 0)
             {
                 State = DeviceConnectionState.Disconnected;
+                Activity.Clear();
                 FileLogger.Info("DeviceConnection", $"Closing connection ({reason}) with {RemoteDeviceId ?? "unknown"}");
 
                 _heartbeatTimer.Stop();

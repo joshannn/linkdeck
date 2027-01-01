@@ -62,10 +62,15 @@ class FileTransferManager(
         sourceStream: InputStream,
         totalBytes: Long,
         fileName: String,
-        expectedPeerFingerprint: String?,
+        peer: DeviceConnection,
+        packetType: String,
         precomputedChecksum: String = "",
         onProgress: (TransferProgress) -> Unit
     ): Pair<Int, String> = withContext(Dispatchers.IO) {
+        if (!peer.allows(packetType, true)) {
+            sourceStream.close()
+            error("Payload sending is disabled or the device disconnected")
+        }
         var checksum = precomputedChecksum
         if (checksum.isEmpty() && sourceStream is FileInputStream) {
             try {
@@ -90,7 +95,7 @@ class FileTransferManager(
         // Find available port in range 17161-17260
         for (port in Packet.FILE_PORT_MIN..Packet.FILE_PORT_MAX) {
             try {
-                serverSocket = tlsSocketFactory.createServerSocket(port, expectedFingerprint = expectedPeerFingerprint)
+                serverSocket = tlsSocketFactory.createServerSocket(port, expectedFingerprint = peer.remoteFingerprint)
                 chosenPort = port
                 break
             } catch (ignored: Exception) {
@@ -123,6 +128,7 @@ class FileTransferManager(
                         while (isActive) {
                             val read = input.read(buffer)
                             if (read == -1) break
+                            check(peer.allows(packetType, true)) { "Transfer access ended" }
                             output.write(buffer, 0, read)
                             bytesSent += read
                             onProgress(TransferProgress(transferId, fileName, bytesSent, totalBytes))
@@ -172,7 +178,8 @@ class FileTransferManager(
         fileName: String,
         expectedBytes: Long,
         expectedChecksum: String,
-        expectedPeerFingerprint: String?,
+        peer: DeviceConnection,
+        packetType: String,
         onProgress: (TransferProgress) -> Unit,
         onComplete: (File?) -> Unit
     ) {
@@ -185,7 +192,8 @@ class FileTransferManager(
             var success = false
             try {
                 Logger.i("FileTransferManager", "Connecting to $host:$port to receive $sanitizedName ($expectedBytes bytes)")
-                socket = tlsSocketFactory.createClientSocket(host, port, expectedPeerFingerprint, timeoutMs = 15000)
+                check(peer.allows(packetType, false)) { "Transfer access ended" }
+                socket = tlsSocketFactory.createClientSocket(host, port, peer.remoteFingerprint, timeoutMs = 15000)
                 activeSockets[transferId] = socket
 
                 val digest = MessageDigest.getInstance("SHA-256")
@@ -199,6 +207,7 @@ class FileTransferManager(
                         while (isActive) {
                             val read = input.read(buffer)
                             if (read == -1) break
+                            check(peer.allows(packetType, false)) { "Transfer access ended" }
                             fileOut.write(buffer, 0, read)
                             bytesRead += read
                             onProgress(TransferProgress(transferId, sanitizedName, bytesRead, expectedBytes))
@@ -216,6 +225,7 @@ class FileTransferManager(
                     return@launch
                 }
 
+                check(isActive && peer.allows(packetType, false)) { "Transfer access ended" }
                 // Rename temporary file to target name
                 if (destFile.exists()) {
                     destFile.delete()

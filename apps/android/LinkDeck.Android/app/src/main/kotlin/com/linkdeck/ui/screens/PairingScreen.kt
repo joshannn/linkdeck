@@ -1,5 +1,6 @@
 package com.linkdeck.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -54,6 +55,12 @@ fun PairingScreen(
         }
     }
 
+    val prompt = pairingState as? PairingState.Request
+    if (prompt != null && (prompt.deviceId != deviceId || prompt.code != code)) return
+    BackHandler(enabled = prompt != null) {
+        prompt?.let { service.connectionManager.rejectPairing(it) }
+    }
+
     Scaffold(
         topBar = { TopAppBar(title = { Text("Pair Device") }) }
     ) { padding ->
@@ -75,7 +82,7 @@ fun PairingScreen(
             Spacer(Modifier.height(16.dp))
 
             Text(
-                text = deviceName,
+                text = prompt?.deviceName ?: deviceName,
                 style = MaterialTheme.typography.headlineSmall,
                 fontWeight = FontWeight.Bold
             )
@@ -114,9 +121,7 @@ fun PairingScreen(
                     )
                     Spacer(Modifier.height(24.dp))
                     OutlinedButton(onClick = {
-                        service.connectionManager.rejectPairing(deviceId, "user_cancelled")
-                        service.pairingManager.resetState()
-                        onFinished()
+                        service.connectionManager.rejectPairing(state)
                     }) {
                         Text("Cancel Pairing")
                     }
@@ -130,23 +135,22 @@ fun PairingScreen(
                     )
                     Spacer(Modifier.height(16.dp))
                     Button(onClick = {
-                        service.pairingManager.resetState()
-                        onFinished()
+                        service.pairingManager.dismissFailure(state)
                     }) {
                         Text("Back")
                     }
                 }
 
-                else -> {
+                is PairingState.Paired, PairingState.Idle -> Unit
+
+                is PairingState.IncomingRequest -> {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(16.dp)
                     ) {
                         OutlinedButton(
                             onClick = {
-                                service.connectionManager.rejectPairing(deviceId, "user_rejected")
-                                service.pairingManager.resetState()
-                                onFinished()
+                                service.connectionManager.rejectPairing(state)
                             },
                             modifier = Modifier.weight(1f),
                             colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)
@@ -156,8 +160,7 @@ fun PairingScreen(
 
                         Button(
                             onClick = {
-                                service.connectionManager.acceptPairing(deviceId)
-                                onFinished()
+                                service.connectionManager.acceptPairing(state)
                             },
                             modifier = Modifier.weight(1f)
                         ) {

@@ -6,22 +6,18 @@ namespace LinkDeck.App.Forms
 {
     public partial class PairingForm : Form
     {
-        private readonly PairingManager _pairingManager;
-        private readonly string _deviceId;
-        private readonly string _deviceName;
-        private readonly string _code;
+        private readonly PairingRequest _request;
+        private readonly Func<bool> _isCurrent;
         private readonly System.Windows.Forms.Timer _timer;
-        private int _secondsRemaining = 60;
 
-        public bool Accepted { get; private set; } = false;
-
-        public PairingForm(PairingManager pairingManager, string deviceId, string deviceName, string code)
+        public PairingForm(PairingRequest request, Func<bool> isCurrent)
         {
             InitializeComponent();
-            _pairingManager = pairingManager ?? throw new ArgumentNullException(nameof(pairingManager));
-            _deviceId = deviceId;
-            _deviceName = deviceName;
-            _code = code;
+            _request = request;
+            _isCurrent = isCurrent;
+            var deviceId = request.DeviceId;
+            var deviceName = request.DeviceName;
+            var code = request.Code;
 
             lblDeviceName.Text = $"Device: {deviceName} ({deviceId.Substring(0, Math.Min(8, deviceId.Length))}...)";
 
@@ -37,29 +33,30 @@ namespace LinkDeck.App.Forms
 
             _timer = new System.Windows.Forms.Timer { Interval = 1000 };
             _timer.Tick += OnTimerTick;
+            UpdateCountdown();
             _timer.Start();
         }
 
         private void OnTimerTick(object? sender, EventArgs e)
         {
-            _secondsRemaining--;
-            if (_secondsRemaining <= 0)
+            if (!_isCurrent())
             {
-                _timer.Stop();
-                _pairingManager.RejectPairing("Pairing dialog timed out");
                 Close();
+                return;
             }
-            else
-            {
-                lblCountdown.Text = $"Request expires in {_secondsRemaining}s";
-                progressBarCountdown.Value = Math.Clamp(_secondsRemaining, 0, 60);
-            }
+            UpdateCountdown();
+        }
+
+        private void UpdateCountdown()
+        {
+            var seconds = Math.Max(0, (int)Math.Ceiling(_request.Remaining.TotalSeconds));
+            lblCountdown.Text = $"Request expires in {seconds}s";
+            progressBarCountdown.Value = Math.Min(seconds, progressBarCountdown.Maximum);
         }
 
         private void btnAccept_Click(object? sender, EventArgs e)
         {
             _timer.Stop();
-            Accepted = true;
             DialogResult = DialogResult.OK;
             Close();
         }
@@ -67,8 +64,6 @@ namespace LinkDeck.App.Forms
         private void btnReject_Click(object? sender, EventArgs e)
         {
             _timer.Stop();
-            Accepted = false;
-            _pairingManager.RejectPairing("User clicked reject");
             DialogResult = DialogResult.Cancel;
             Close();
         }

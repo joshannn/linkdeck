@@ -1,5 +1,5 @@
 #define AppName "LinkDeck"
-#define AppVersion "1.1.6"
+#define AppVersion "1.2.0"
 #define AppPublisher "LinkDeck"
 #define AppURL "https://github.com/joshannn/linkdeck"
 #define AppExeName "LinkDeck.App.exe"
@@ -32,8 +32,8 @@ SolidCompression=yes
 CloseApplications=yes
 RestartApplications=no
 SetupLogging=yes
-VersionInfoVersion=1.1.6.0
-VersionInfoProductVersion=1.1.6.0
+VersionInfoVersion=1.2.0.0
+VersionInfoProductVersion=1.2.0.0
 VersionInfoDescription=LinkDeck Windows Installer
 VersionInfoProductName=LinkDeck
 

@@ -89,7 +89,7 @@ namespace LinkDeck.Core.Plugins
                 fileName: fileName,
                 expectedBytes: size,
                 expectedChecksum: packet.PayloadChecksum,
-                expectedPeerFingerprint: connection.RemoteFingerprint
+                peer: connection, packetType: PacketTypes.FileSend
             ).ConfigureAwait(false);
 
             if (savedPath != null)
@@ -204,7 +204,7 @@ namespace LinkDeck.Core.Plugins
                 sourceStream: fileStream,
                 totalBytes: file.Length,
                 fileName: file.Name,
-                expectedPeerFingerprint: connection.RemoteFingerprint
+                peer: connection, packetType: PacketTypes.FileSend
             ).ConfigureAwait(false);
 
             var body = JsonSerializer.SerializeToElement(new
@@ -240,7 +240,7 @@ namespace LinkDeck.Core.Plugins
                 sourceStream: fileStream,
                 totalBytes: file.Length,
                 fileName: file.Name,
-                expectedPeerFingerprint: conn.RemoteFingerprint
+                peer: conn, packetType: PacketTypes.FileSend
             ).ConfigureAwait(false);
 
             var body = JsonSerializer.SerializeToElement(new

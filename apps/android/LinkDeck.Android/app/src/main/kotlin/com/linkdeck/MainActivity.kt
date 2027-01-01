@@ -1,5 +1,6 @@
 package com.linkdeck
 
+import android.app.KeyguardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -13,7 +14,7 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.lifecycle.lifecycleScope
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -35,6 +36,7 @@ import com.linkdeck.protocol.PairingState
 import com.linkdeck.service.LinkDeckService
 import com.linkdeck.ui.navigation.Routes
 import com.linkdeck.ui.screens.ClipboardScreen
+import com.linkdeck.ui.screens.ClipboardTargetScreen
 import com.linkdeck.ui.screens.CommandScreen
 import com.linkdeck.ui.screens.DeviceListScreen
 import com.linkdeck.ui.screens.FileBrowserScreen
@@ -53,19 +55,18 @@ import com.linkdeck.ui.screens.SettingsScreen
 import com.linkdeck.ui.screens.StatusScreen
 import com.linkdeck.ui.screens.TouchpadScreen
 import com.linkdeck.ui.theme.LinkDeckTheme
-import com.linkdeck.util.Logger
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
 
 class MainActivity : ComponentActivity() {
 
     private var boundService by mutableStateOf<LinkDeckService?>(null)
-    private var isBound = false
+    private var isBound by mutableStateOf(false)
     private var currentRoute: String? = null
     private var pendingShareIntent: Intent? = null
-    private var clipboardSyncOnResumePending = false
+    private var resumed by mutableStateOf(false)
+    private var focused by mutableStateOf(false)
+    private var clipboardSyncOnResumePending by mutableStateOf(false)
+    private var explicitClipboardSendPending by mutableStateOf(false)
+    private var sharedText by mutableStateOf<String?>(null)
     private var useHardwareVolumeKeys: Boolean = true
 
     private val serviceConnection = object : ServiceConnection {
@@ -73,12 +74,6 @@ class MainActivity : ComponentActivity() {
             val localBinder = binder as? LinkDeckService.LocalBinder
             boundService = localBinder?.getService()
             isBound = true
-            Logger.d("MainActivity", "Bound to LinkDeck service; waiting for clipboard resume catch-up")
-            syncClipboardAfterResumeIfNeeded()
-            pendingShareIntent?.let {
-                handleShareIntent(it)
-                pendingShareIntent = null
-            }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -96,8 +91,8 @@ class MainActivity : ComponentActivity() {
         }
         ContextCompat.startForegroundService(this, startIntent)
 
-        if (intent?.action == Intent.ACTION_SEND || intent?.action == Intent.ACTION_SEND_MULTIPLE) {
-            pendingShareIntent = intent
+        if (savedInstanceState == null || savedInstanceState.getBoolean("pendingClipboard")) {
+            receiveIntent(intent)
         }
 
         setContent {
@@ -108,6 +103,44 @@ class MainActivity : ComponentActivity() {
                 currentRoute = backStackEntry?.destination?.route
 
                 val isReady by service?.isReadyFlow?.collectAsState() ?: remember { mutableStateOf(false) }
+
+                val clipboard = remember(service, isReady) {
+                    if (isReady) service?.pluginManager?.getPlugin("clipboard") as? ClipboardPlugin else null
+                }
+                val autoClipboard by service?.preferences?.autoClipboardFlow?.collectAsState(initial = false)
+                    ?: remember { mutableStateOf(false) }
+
+                DisposableEffect(clipboard, resumed, autoClipboard, explicitClipboardSendPending) {
+                    val keyguard = getSystemService(KeyguardManager::class.java)
+                    val access = {
+                        resumed && hasWindowFocus() && isBound && boundService === service &&
+                            !keyguard.isKeyguardLocked && !keyguard.isDeviceLocked
+                    }
+                    if (resumed) {
+                        clipboard?.foreground = access
+                        clipboard?.choosingTarget = explicitClipboardSendPending
+                        clipboard?.autoSync = autoClipboard
+                    }
+                    onDispose {
+                        if (clipboard?.foreground === access) {
+                            clipboard.foreground = null
+                            clipboard.autoSync = false
+                        }
+                    }
+                }
+                LaunchedEffect(clipboard, isBound, resumed, focused, autoClipboard, clipboardSyncOnResumePending) {
+                    if (clipboard != null && isBound && resumed && focused && autoClipboard &&
+                        clipboardSyncOnResumePending && !explicitClipboardSendPending) {
+                        clipboardSyncOnResumePending = false
+                        clipboard.handleLocalClipboardChanged()
+                    }
+                }
+                LaunchedEffect(service, isReady) {
+                    if (isReady) pendingShareIntent?.let {
+                        pendingShareIntent = null
+                        handleFileShare(it)
+                    }
+                }
 
                 val prefVolumeKeys by service?.preferences?.volumeKeysControlPcFlow?.collectAsState(initial = true)
                     ?: remember { mutableStateOf(true) }
@@ -125,7 +158,8 @@ class MainActivity : ComponentActivity() {
                     remember { mutableStateOf<PairingState>(PairingState.Idle) }
                 }
 
-                LaunchedEffect(pairingState) {
+                LaunchedEffect(pairingState, explicitClipboardSendPending, isRinging) {
+                    if (explicitClipboardSendPending || isRinging) return@LaunchedEffect
                     when (val ps = pairingState) {
                         is PairingState.IncomingRequest -> {
                             navController.navigate(
@@ -147,6 +181,16 @@ class MainActivity : ComponentActivity() {
 
                 if (isRinging && findPhonePlugin != null) {
                     FindPhoneRingingScreen(onDismiss = { findPhonePlugin.stopRinging() })
+                } else if (explicitClipboardSendPending) {
+                    ClipboardTargetScreen(
+                        service = service?.takeIf { isReady },
+                        plugin = clipboard,
+                        sharedText = sharedText,
+                        onFinished = {
+                            explicitClipboardSendPending = false
+                            sharedText = null
+                        }
+                    )
                 } else {
                     NavHost(navController = navController, startDestination = Routes.DEVICE_LIST) {
                         composable(Routes.DEVICE_LIST) {
@@ -298,52 +342,50 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        clipboardSyncOnResumePending = true
-        Logger.d("MainActivity", "Activity resumed; queueing clipboard catch-up")
-        syncClipboardAfterResumeIfNeeded()
+        resumed = true
+        clipboardSyncOnResumePending = !explicitClipboardSendPending
+    }
+
+    override fun onPause() {
+        resumed = false
+        super.onPause()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) {
-            syncClipboardAfterResumeIfNeeded()
-        }
+        focused = hasFocus
     }
 
-    private fun syncClipboardAfterResumeIfNeeded() {
-        if (!clipboardSyncOnResumePending || !isBound) return
-        val service = boundService ?: return
-        clipboardSyncOnResumePending = false
-
-        lifecycleScope.launch {
-            try {
-                service.isReadyFlow.first { it }
-                delay(350L)
-                if (!service.preferences.autoClipboardFlow.first()) {
-                    Logger.d("MainActivity", "Clipboard catch-up skipped because auto-sync is disabled")
-                    return@launch
-                }
-                val clipboardPlugin = service.pluginManager.getPlugin("clipboard") as? ClipboardPlugin ?: return@launch
-                // Android may block clipboard reads while LinkDeck is backgrounded. Catch up
-                // with the current value as soon as the activity is foregrounded again.
-                clipboardPlugin.sendCurrentClipboard(ignoreDuplicateToReceived = true)
-                Logger.d("MainActivity", "Requested foreground clipboard catch-up")
-            } catch (_: Exception) {
-                Logger.w("MainActivity", "Clipboard catch-up failed while returning to foreground")
-                // The normal clipboard listener and the explicit Send action remain available.
-            }
-        }
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putBoolean("pendingClipboard", explicitClipboardSendPending)
+        super.onSaveInstanceState(outState)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        if (intent.action == Intent.ACTION_SEND || intent.action == Intent.ACTION_SEND_MULTIPLE) {
-            if (boundService?.isReadyFlow?.value == true) {
-                handleShareIntent(intent)
-            } else {
-                pendingShareIntent = intent
+        setIntent(intent)
+        receiveIntent(intent)
+    }
+
+    private fun receiveIntent(intent: Intent) {
+        pendingShareIntent = null
+        sharedText = null
+        explicitClipboardSendPending = false
+        when {
+            intent.action == LinkDeckService.ACTION_SEND_CLIPBOARD -> Unit
+            intent.action == Intent.ACTION_SEND && !intent.hasExtra(Intent.EXTRA_STREAM) -> {
+                sharedText = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.takeIf { it.isNotEmpty() }
+                    ?: return
             }
+            intent.action == Intent.ACTION_SEND || intent.action == Intent.ACTION_SEND_MULTIPLE -> {
+                if (boundService?.isReadyFlow?.value == true) handleFileShare(intent)
+                else pendingShareIntent = intent
+                return
+            }
+            else -> return
         }
+        clipboardSyncOnResumePending = false
+        explicitClipboardSendPending = true
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
@@ -367,7 +409,7 @@ class MainActivity : ComponentActivity() {
         return super.onKeyDown(keyCode, event)
     }
 
-    private fun handleShareIntent(intent: Intent) {
+    private fun handleFileShare(intent: Intent) {
         val service = boundService ?: return
         val devId = service.activeTargetDeviceId ?: service.connectionManager.activeConnections.value.keys.firstOrNull()
         if (devId == null) {
@@ -376,7 +418,6 @@ class MainActivity : ComponentActivity() {
         }
 
         val filePlugin = service.pluginManager.getPlugin("file") as? FilePlugin
-        val clipPlugin = service.pluginManager.getPlugin("clipboard") as? ClipboardPlugin
 
         when (intent.action) {
             Intent.ACTION_SEND -> {
@@ -386,14 +427,10 @@ class MainActivity : ComponentActivity() {
                     @Suppress("DEPRECATION")
                     intent.getParcelableExtra(Intent.EXTRA_STREAM)
                 }
-                val text = intent.getStringExtra(Intent.EXTRA_TEXT)
 
                 if (streamUri != null) {
                     filePlugin?.sendFileToPc(devId, streamUri)
                     Toast.makeText(this, "Sending shared file to PC...", Toast.LENGTH_SHORT).show()
-                } else if (!text.isNullOrEmpty()) {
-                    clipPlugin?.sendTextToPc(devId, text)
-                    Toast.makeText(this, "Sent shared text to PC clipboard", Toast.LENGTH_SHORT).show()
                 }
             }
 

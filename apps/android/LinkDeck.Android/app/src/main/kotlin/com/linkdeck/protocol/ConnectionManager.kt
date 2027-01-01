@@ -15,9 +15,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import java.net.InetAddress
-import java.net.InetSocketAddress
+import kotlinx.serialization.json.JsonPrimitive
 import java.util.concurrent.ConcurrentHashMap
 import javax.net.ssl.SSLServerSocket
 import javax.net.ssl.SSLSocket
@@ -41,8 +39,8 @@ class ConnectionManager(
     private var serverJob: Job? = null
 
     private val connections = ConcurrentHashMap<String, DeviceConnection>()
-    private val pendingConnections = ConcurrentHashMap<String, DeviceConnection>()
-    private val pendingOutgoingPairHosts = ConcurrentHashMap.newKeySet<String>()
+    private val pendingConnections = ConcurrentHashMap.newKeySet<DeviceConnection>()
+    @Volatile private var stopped = false
     private val connectingHosts = ConcurrentHashMap.newKeySet<String>()
     private val _activeConnections = MutableStateFlow<Map<String, DeviceConnection>>(emptyMap())
     val activeConnections: StateFlow<Map<String, DeviceConnection>> = _activeConnections.asStateFlow()
@@ -58,19 +56,22 @@ class ConnectionManager(
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     fun start() {
+        stopped = false
         startServer()
         registerNetworkCallback()
         Logger.i("ConnectionManager", "Connection manager started")
     }
 
     fun stop() {
+        stopped = true
+        pairingManager.stopPairing()
         unregisterNetworkCallback()
         stopServer()
         reconnectJobs.values.forEach { it.cancel() }
         reconnectJobs.clear()
         connections.values.forEach { it.close("Manager stopping") }
         connections.clear()
-        pendingConnections.values.forEach { it.close("Manager stopping") }
+        pendingConnections.forEach { it.close("Manager stopping") }
         pendingConnections.clear()
         _activeConnections.value = emptyMap()
         Logger.i("ConnectionManager", "Connection manager stopped")
@@ -119,28 +120,7 @@ class ConnectionManager(
     private fun handleIncomingSocket(socket: SSLSocket) {
         scope.launch(Dispatchers.IO) {
             try {
-                var conn: DeviceConnection? = null
-                conn = DeviceConnection(
-                    socket = socket,
-                    scope = scope,
-                    isIncoming = true,
-                    onPacketReceived = { connection, packet ->
-                        handlePacket(connection, packet)
-                    },
-                    onDisconnected = { connection, reason ->
-                        handleDisconnected(connection, reason)
-                    }
-                )
-
-                // Send our identity packet immediately
-                conn.send(
-                    Packet.identity(
-                        deviceId = localDeviceId,
-                        deviceName = localDeviceName,
-                        deviceType = "phone",
-                        plugins = localPlugins
-                    )
-                )
+                openConnection(socket, incoming = true)
             } catch (e: Exception) {
                 Logger.e("ConnectionManager", "Error establishing incoming connection: ${e.message}", e)
                 try {
@@ -151,217 +131,201 @@ class ConnectionManager(
         }
     }
 
-    /**
-     * Connects to a remote device by host/port.
-     */
-    fun connectToDevice(host: String, port: Int = Packet.TCP_PORT, expectedFingerprint: String? = null) {
-        if (!connectingHosts.add(host)) return
+    private fun openConnection(
+        socket: SSLSocket, incoming: Boolean, intent: PairingManager.OutgoingIntent? = null
+    ) {
+        val conn = DeviceConnection(
+            socket = socket, scope = scope, isIncoming = incoming,
+            authorize = { peer, type, sending -> FeatureAccess.allows(owner(peer), type, sending) },
+            identity = Packet.identity(localDeviceId, localDeviceName, plugins = localPlugins),
+            onPacketReceived = { peer, packet -> handlePacket(peer, packet, intent) },
+            onDisconnected = { peer, _ ->
+                pairingManager.abandon(intent)
+                handleDisconnected(peer)
+            }
+        )
+        pendingConnections.add(conn)
+        if (stopped) conn.close("Manager stopping") else conn.start()
+    }
 
+    fun connectToDevice(host: String, port: Int = Packet.TCP_PORT, expectedFingerprint: String? = null) {
+        if (expectedFingerprint != null && pairingManager.getDeviceByFingerprint(expectedFingerprint)?.connectionPaused != false) return
+        connect(host, port, expectedFingerprint, null)
+    }
+
+    fun initiatePairing(host: String, port: Int = Packet.TCP_PORT, expectedId: String? = null) {
+        if (stopped) return
+        val intent = pairingManager.reserveOutgoing(expectedId) ?: return
+        connect(host, port, null, intent)
+    }
+
+    private fun connect(host: String, port: Int, fingerprint: String?, intent: PairingManager.OutgoingIntent?) {
+        // Explicit pairing always owns a fresh socket. A discovery or reconnect socket
+        // on the same host must never inherit that intent.
+        if (intent == null && !connectingHosts.add(host)) return
         scope.launch(Dispatchers.IO) {
             try {
-                Logger.i("ConnectionManager", "Initiating outgoing TLS connection to $host:$port")
-                val socket = tlsSocketFactory.createClientSocket(host, port, expectedFingerprint)
-
-                var conn: DeviceConnection? = null
-                conn = DeviceConnection(
-                    socket = socket,
-                    scope = scope,
-                    isIncoming = false,
-                    onPacketReceived = { connection, packet ->
-                        handlePacket(connection, packet)
-                    },
-                    onDisconnected = { connection, reason ->
-                        handleDisconnected(connection, reason)
-                    }
-                )
-
-                // Send our identity packet immediately
-                conn.send(
-                    Packet.identity(
-                        deviceId = localDeviceId,
-                        deviceName = localDeviceName,
-                        deviceType = "phone",
-                        plugins = localPlugins
-                    )
-                )
+                val socket = tlsSocketFactory.createClientSocket(host, port, fingerprint)
+                try {
+                    openConnection(socket, incoming = false, intent = intent)
+                } catch (e: Exception) {
+                    socket.close()
+                    throw e
+                }
             } catch (e: Exception) {
+                pairingManager.abandon(intent)
                 Logger.w("ConnectionManager", "Failed to connect to $host:$port: ${e.message}")
             } finally {
-                connectingHosts.remove(host)
+                if (intent == null) connectingHosts.remove(host)
             }
         }
     }
 
-    /**
-     * Connects to a remote device and initiates pairing once identity handshake completes.
-     */
-    fun initiatePairing(host: String, port: Int = Packet.TCP_PORT) {
-        val existing = pendingConnections.values.firstOrNull {
-            it.socket.inetAddress.hostAddress == host
-        }
-        if (existing != null) {
-            val devId = existing.remoteDeviceId
-            val devName = existing.remoteDeviceName ?: "PC"
-            val remoteFp = existing.remoteFingerprint
-            if (devId != null && remoteFp != null) {
-                val localFp = CertificateManager.getFingerprint(tlsSocketFactory.localCertificate)
-                existing.send(Packet.pairRequest())
-                pairingManager.startOutgoingPairing(devId, devName, localFp, remoteFp)
-                return
-            }
-        }
-        pendingOutgoingPairHosts.add(host)
-        connectToDevice(host, port, null)
+    fun acceptPairing(request: PairingState.IncomingRequest) {
+        scope.launch(Dispatchers.IO) { pairingManager.approve(request) }
     }
 
-    fun acceptPairing(deviceId: String) {
-        val conn = pendingConnections.remove(deviceId) ?: return
-        val remoteFp = conn.remoteFingerprint ?: return
-        val devName = conn.remoteDeviceName ?: "PC"
-        pairingManager.confirmPairing(
-            deviceId = deviceId,
-            deviceName = devName,
-            remoteFingerprint = remoteFp,
-            supportedPlugins = localPlugins.toSet()
-        )
-        conn.send(Packet.pairAccept())
-        conn.setPaired(deviceId, devName)
-        connections[deviceId] = conn
-        _activeConnections.value = connections.toMap()
-        resetBackoff(deviceId)
+    fun rejectPairing(request: PairingState.Request) {
+        pairingManager.cancel(request)
     }
 
-    fun rejectPairing(deviceId: String, reason: String = "user_rejected") {
-        val conn = pendingConnections.remove(deviceId)
-        conn?.send(Packet.pairReject(reason))
-        conn?.close("Pairing rejected")
-        pairingManager.rejectPairing(reason)
+    fun pauseDevice(device: PairedDevice): Boolean {
+        if (!pairingManager.setPaused(device, true)) return false
+        resetBackoff(device.deviceId)
+        connections[device.deviceId]?.close("Disconnected locally")
+        return true
     }
 
-    fun unpairDevice(deviceId: String) {
+    fun reconnectDevice(device: PairedDevice, discovered: DiscoveredDevice?): Boolean {
+        val current = pairingManager.getPairedDevice(device.deviceId) ?: return false
+        if (current.certFingerprint != device.certFingerprint || current.connectionPaused != device.connectionPaused) return false
+        if (current.connectionPaused && !pairingManager.setPaused(current, false)) return false
+        resetBackoff(device.deviceId)
+        val nearby = discovered?.takeIf { it.deviceId == device.deviceId }
+        val host = nearby?.host ?: knownHosts[device.deviceId]
+        if (host != null) connectToDevice(host, nearby?.port ?: Packet.TCP_PORT, current.certFingerprint)
+        return true
+    }
+
+    fun unpairDevice(device: PairedDevice): Boolean {
+        val deviceId = device.deviceId
+        if (!pairingManager.unpairDevice(deviceId, device.certFingerprint)) return false
+        knownHosts.remove(deviceId)
         connections.remove(deviceId)?.let { conn ->
             conn.send(Packet.pairUnpair())
             conn.close("Unpaired by user")
             _activeConnections.value = connections.toMap()
         }
-        pendingConnections.remove(deviceId)?.close("Unpaired by user")
+        pendingConnections.filter { it.remoteDeviceId == deviceId }.forEach { it.close("Unpaired by user") }
         resetBackoff(deviceId)
-        pairingManager.unpairDevice(deviceId)
+        return true
     }
 
-    private fun handlePacket(connection: DeviceConnection, packet: Packet) {
+    private fun owner(connection: DeviceConnection): PairedDevice? {
+        if (stopped || connection.state.value !is ConnectionState.Paired) return null
+        val id = connection.remoteDeviceId ?: return null
+        val device = pairingManager.getPairedDevice(id)
+        return device?.takeIf { FeatureAccess.owns(connection, connections[id], it, connection.remoteFingerprint) }
+    }
+
+    private fun activate(connection: DeviceConnection) {
+        val id = connection.remoteDeviceId ?: return
+        if (stopped || !pendingConnections.remove(connection) || !connection.setPaired()) return
+        knownHosts[id] = connection.socket.inetAddress.hostAddress ?: ""
+        val previous = connections.put(id, connection)
+        if (owner(connection) == null) {
+            connection.close("Pairing changed or paused")
+            previous?.close("Pairing changed or paused")
+            return
+        }
+        _activeConnections.value = connections.toMap()
+        resetBackoff(id)
+        previous?.close("Replaced by authenticated connection")
+        // A disconnect may have raced registration while this socket was still pending.
+        if (connection.state.value is ConnectionState.Disconnected) handleDisconnected(connection)
+    }
+
+    private fun beginPairing(connection: DeviceConnection, intent: PairingManager.OutgoingIntent?) {
+        if (connection !in pendingConnections || stopped) return
+        val localFp = CertificateManager.getFingerprint(tlsSocketFactory.localCertificate)
+        val started = pairingManager.begin(connection, localFp, localPlugins.toSet(), intent) {
+            activate(connection)
+        }
+        if (!started && intent != null) connection.close("Pairing request unavailable")
+    }
+
+    private fun handlePacket(
+        connection: DeviceConnection, packet: Packet, intent: PairingManager.OutgoingIntent?
+    ) {
+        if (stopped) return
         when (packet.type) {
             PacketType.IDENTITY -> {
-                val remoteDevId = packet.body["deviceId"]?.toString()?.trim('"') ?: return
-                val remoteDevName = packet.body["deviceName"]?.toString()?.trim('"') ?: "Unknown"
-                val remoteFingerprint = connection.remoteFingerprint ?: return
-
-                val remoteHost = connection.socket.inetAddress.hostAddress ?: ""
-                knownHosts[remoteDevId] = remoteHost
-
-                // Check if device is paired
-                val pairedDevice = pairingManager.getPairedDevice(remoteDevId)
-                if (pairedDevice != null) {
-                    // Certificate Pinning Verification
-                    if (!pairedDevice.certFingerprint.equals(remoteFingerprint, ignoreCase = true)) {
-                        Logger.e("ConnectionManager", "Certificate mismatch for paired device $remoteDevId! Closing connection.")
-                        connection.close("Certificate mismatch")
-                        return
-                    }
-
-                    pendingConnections.remove(remoteDevId)
-                    connection.setPaired(remoteDevId, remoteDevName)
-                    connections[remoteDevId] = connection
-                    _activeConnections.value = connections.toMap()
-                    pairingManager.updateLastSeen(remoteDevId)
-                    resetBackoff(remoteDevId)
-                    Logger.i("ConnectionManager", "Connected and authenticated with paired device: $remoteDevName ($remoteDevId)")
-                } else {
-                    connection.setIdentity(remoteDevId, remoteDevName)
-                    pendingConnections[remoteDevId] = connection
-                    Logger.i("ConnectionManager", "Unpaired device connected: $remoteDevName ($remoteDevId). Awaiting pairing.")
-
-                    if (pendingOutgoingPairHosts.remove(remoteHost)) {
-                        val localFp = CertificateManager.getFingerprint(tlsSocketFactory.localCertificate)
-                        connection.send(Packet.pairRequest())
-                        pairingManager.startOutgoingPairing(remoteDevId, remoteDevName, localFp, remoteFingerprint)
-                    }
+                if (connection.remoteDeviceId != null || !connection.availableForPairing) {
+                    connection.close("Repeated identity")
+                    return
+                }
+                val id = (packet.body["deviceId"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+                val fp = connection.remoteFingerprint
+                if (id.isNullOrBlank() || !id.matches(Regex("[a-zA-Z0-9._-]{1,128}")) || fp.isNullOrBlank()) {
+                    connection.close("Invalid identity")
+                    return
+                }
+                val name = (packet.body["deviceName"] as? JsonPrimitive)?.content?.ifBlank { "PC" } ?: "PC"
+                val paired = pairingManager.getPairedDevice(id)
+                if (paired != null && !paired.certFingerprint.equals(fp, ignoreCase = true)) {
+                    connection.close("Certificate mismatch")
+                    return
+                }
+                if (paired?.connectionPaused == true) {
+                    connection.close("Connection paused")
+                    return
+                }
+                connection.setIdentity(id, name, SessionActivity.capabilities(packet.body["plugins"]))
+                if (paired != null) {
+                    pairingManager.abandon(intent)
+                    activate(connection)
+                    pairingManager.updateLastSeen(id)
+                } else if (intent != null) {
+                    beginPairing(connection, intent)
                 }
             }
 
             PacketType.PAIR_REQUEST -> {
-                val remoteDevId = connection.remoteDeviceId
-                    ?: packet.body["deviceId"]?.toString()?.trim('"')
-                    ?: return
-                val remoteDevName = connection.remoteDeviceName
-                    ?: packet.body["deviceName"]?.toString()?.trim('"')
-                    ?: "Unknown Device"
-                val remoteFp = connection.remoteFingerprint ?: return
-                connection.setIdentity(remoteDevId, remoteDevName)
-                pendingConnections[remoteDevId] = connection
-                val localFp = CertificateManager.getFingerprint(tlsSocketFactory.localCertificate)
-                // Trigger incoming pairing dialog on phone
-                pairingManager.handleIncomingPairRequest(remoteDevId, remoteDevName, localFp, remoteFp)
+                if (connection.remoteDeviceId != null && intent == null) beginPairing(connection, null)
             }
 
-            PacketType.PAIR_ACCEPT -> {
-                val remoteDevId = connection.remoteDeviceId ?: return
-                val remoteDevName = connection.remoteDeviceName ?: "PC"
-                val remoteFp = connection.remoteFingerprint ?: return
-                pendingConnections.remove(remoteDevId)
-                pairingManager.confirmPairing(
-                    deviceId = remoteDevId,
-                    deviceName = remoteDevName,
-                    remoteFingerprint = remoteFp,
-                    supportedPlugins = localPlugins.toSet()
-                )
-                connection.setPaired(remoteDevId, remoteDevName)
-                connections[remoteDevId] = connection
-                _activeConnections.value = connections.toMap()
-                resetBackoff(remoteDevId)
-            }
+            PacketType.PAIR_ACCEPT -> pairingManager.remoteAccepted(connection)
 
             PacketType.PAIR_REJECT -> {
-                val remoteDevId = connection.remoteDeviceId
-                if (remoteDevId != null) pendingConnections.remove(remoteDevId)
-                val reason = packet.body["reason"]?.toString()?.trim('"') ?: "Rejected"
-                pairingManager.rejectPairing(reason)
-                connection.close("Pairing rejected: $reason")
-            }
-
-            PacketType.PAIR_UNPAIR -> {
-                val remoteDevId = connection.remoteDeviceId ?: return
-                pendingConnections.remove(remoteDevId)
-                pairingManager.unpairDevice(remoteDevId)
-                connection.close("Unpaired by remote device")
+                if (connection in pendingConnections) {
+                    pairingManager.disconnected(connection, "Pairing rejected")
+                    connection.close("Pairing rejected")
+                }
             }
 
             else -> {
-                // Enforce security: Reject packets from unpaired devices
-                val devId = connection.remoteDeviceId
-                if (devId == null || !pairingManager.isDevicePaired(devId)) {
-                    Logger.w("ConnectionManager", "Rejecting packet ${packet.type} from unpaired device")
-                    return
+                if (packet.type == PacketType.PAIR_UNPAIR) {
+                    val device = owner(connection) ?: return
+                    if (!connections.remove(device.deviceId, connection)) return
+                    _activeConnections.value = connections.toMap()
+                    pairingManager.unpairDevice(device.deviceId, device.certFingerprint)
+                    connection.close("Unpaired by remote device")
+                } else if (owner(connection) != null) {
+                    val allowed = connection.allows(packet.type, sending = false)
+                    connection.activity.record(packet.type, false, allowed)
+                    if (allowed) onPacketReceived(connection, packet)
                 }
-
-                // Dispatch to application plugins
-                onPacketReceived(connection, packet)
             }
         }
     }
 
-    private fun handleDisconnected(connection: DeviceConnection, reason: String?) {
-        val devId = connection.remoteDeviceId
-        if (devId != null) {
-            pendingConnections.remove(devId, connection)
-            connections.remove(devId, connection)
-            _activeConnections.value = connections.toMap()
-
-            // If this was a paired device, schedule reconnect
-            if (pairingManager.isDevicePaired(devId)) {
-                scheduleReconnect(devId)
-            }
-        }
+    private fun handleDisconnected(connection: DeviceConnection) {
+        pendingConnections.remove(connection)
+        pairingManager.disconnected(connection)
+        val id = connection.remoteDeviceId ?: return
+        if (!connections.remove(id, connection)) return
+        _activeConnections.value = connections.toMap()
+        if (!stopped && pairingManager.getPairedDevice(id)?.connectionPaused == false) scheduleReconnect(id)
     }
 
     /**
@@ -387,7 +351,7 @@ class ConnectionManager(
 
             val host = knownHosts[deviceId]
             val paired = pairingManager.getPairedDevice(deviceId)
-            if (host != null && paired != null) {
+            if (host != null && paired?.connectionPaused == false) {
                 connectToDevice(host, Packet.TCP_PORT, paired.certFingerprint)
             }
         }
@@ -405,7 +369,7 @@ class ConnectionManager(
     fun retryAllDisconnectedNow() {
         Logger.i("ConnectionManager", "Network change or wake event: triggering immediate reconnect for all paired devices")
         for (paired in pairingManager.pairedDevices.value) {
-            if (!connections.containsKey(paired.deviceId)) {
+            if (!paired.connectionPaused && !connections.containsKey(paired.deviceId)) {
                 resetBackoff(paired.deviceId)
                 val host = knownHosts[paired.deviceId]
                 if (host != null) {

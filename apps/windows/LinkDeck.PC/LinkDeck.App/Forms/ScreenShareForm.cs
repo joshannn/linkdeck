@@ -34,7 +34,7 @@ namespace LinkDeck.App.Forms
             var toolbar = new Panel { Dock = DockStyle.Top, Height = 42, Padding = new Padding(12, 8, 12, 4) };
             _allowControl.Text = "Allow PC to control the phone";
             _allowControl.AutoSize = true;
-            _allowControl.CheckedChanged += (_, _) => _screenPlugin.SetLocalInputPermission(DeviceId, _allowControl.Checked);
+            _allowControl.CheckedChanged += (_, _) => _screenPlugin.SetLocalInputPermission(_connection, _allowControl.Checked);
             toolbar.Controls.Add(_allowControl);
 
             var keyboardBar = new Panel { Dock = DockStyle.Bottom, Height = 82, Padding = new Padding(10, 5, 10, 5) };
@@ -55,7 +55,7 @@ namespace LinkDeck.App.Forms
             foreach (var key in new[] { "enter", "tab", "backspace", "escape", "left", "right" })
             {
                 var button = new Button { Text = key switch { "escape" => "Esc", "backspace" => "Backspace", _ => char.ToUpperInvariant(key[0]) + key[1..] }, AutoSize = true, Height = 28, Margin = new Padding(0, 2, 6, 0) };
-                button.Click += (_, _) => _screenPlugin.SendKey(DeviceId, key);
+                button.Click += (_, _) => _screenPlugin.SendKey(_connection, key);
                 keyRow.Controls.Add(button);
             }
             keyboardBar.Controls.Add(keyRow);
@@ -76,11 +76,11 @@ namespace LinkDeck.App.Forms
             FormClosed += OnFormClosed;
         }
 
-        private string DeviceId => _connection.RemoteDeviceId ?? string.Empty;
+
 
         private void OnFrameReceived(DeviceConnection connection, Bitmap frame, int sourceWidth, int sourceHeight)
         {
-            if (!string.Equals(connection.RemoteDeviceId, DeviceId, StringComparison.OrdinalIgnoreCase) || IsDisposed) return;
+            if (!ReferenceEquals(connection, _connection) || IsDisposed) return;
             var copy = new Bitmap(frame);
             try
             {
@@ -116,7 +116,7 @@ namespace LinkDeck.App.Forms
             AddPoint(e.Location);
             _pointerDown = false;
             _viewer.Capture = false;
-            _screenPlugin.SendGesture(DeviceId, _gesture.ToArray());
+            _screenPlugin.SendGesture(_connection, _gesture.ToArray());
             _gesture.Clear();
         }
 
@@ -137,14 +137,14 @@ namespace LinkDeck.App.Forms
         private void SendText()
         {
             if (!_allowControl.Checked || string.IsNullOrWhiteSpace(_textToSend.Text)) return;
-            _screenPlugin.SendText(DeviceId, _textToSend.Text);
+            _screenPlugin.SendText(_connection, _textToSend.Text);
             _textToSend.Clear();
             _textToSend.Focus();
         }
 
-        private void OnShareStopped(string deviceId)
+        private void OnShareStopped(DeviceConnection connection)
         {
-            if (!string.Equals(deviceId, DeviceId, StringComparison.OrdinalIgnoreCase) || IsDisposed) return;
+            if (!ReferenceEquals(connection, _connection) || IsDisposed) return;
             _closingFromPeer = true;
             try { if (IsHandleCreated) BeginInvoke(new Action(Close)); }
             catch (InvalidOperationException) { }
@@ -155,7 +155,7 @@ namespace LinkDeck.App.Forms
             _screenPlugin.FrameReceived -= OnFrameReceived;
             _screenPlugin.ShareStopped -= OnShareStopped;
             _viewer.Image?.Dispose();
-            if (!_closingFromPeer) _screenPlugin.StopShare(DeviceId);
+            if (!_closingFromPeer) _screenPlugin.StopShare(_connection);
         }
     }
 }

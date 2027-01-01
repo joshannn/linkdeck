@@ -101,7 +101,7 @@ class FilePlugin(
             fileName = fileName,
             expectedBytes = size,
             expectedChecksum = packet.payloadChecksum,
-            expectedPeerFingerprint = connection.remoteFingerprint,
+            peer = connection, packetType = PacketType.FILE_SEND,
             onProgress = { progress ->
                 _transferProgressFlow.tryEmit(progress)
             },
@@ -235,7 +235,7 @@ class FilePlugin(
                     sourceStream = inputStream,
                     totalBytes = fileSize,
                     fileName = fileName,
-                    expectedPeerFingerprint = connection.remoteFingerprint,
+                    peer = connection, packetType = PacketType.FILE_SEND,
                     precomputedChecksum = sha256,
                     onProgress = { _transferProgressFlow.tryEmit(it) }
                 )
@@ -328,7 +328,7 @@ class FilePlugin(
                     sourceStream = inputStream,
                     totalBytes = fileSize,
                     fileName = fileName,
-                    expectedPeerFingerprint = conn.remoteFingerprint,
+                    peer = conn, packetType = PacketType.FILE_SEND,
                     precomputedChecksum = sha256,
                     onProgress = { progress ->
                         _transferProgressFlow.tryEmit(progress)

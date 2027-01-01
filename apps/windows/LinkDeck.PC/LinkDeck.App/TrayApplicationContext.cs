@@ -72,7 +72,6 @@ namespace LinkDeck.App
             // 1. Initialize configuration and stores
             _appSettings = new AppSettings();
             _deviceStore = new DeviceStore();
-            MigrateScreenShareCapability();
 
             // 2. Security and certificates
             _certificateManager = new CertificateManager();
@@ -107,7 +106,7 @@ namespace LinkDeck.App
             _filePlugin = new FilePlugin(_appSettings, _connectionManager, _fileTransferManager);
             _statusPlugin = new StatusPlugin(_connectionManager, _audioManager);
             _commandPlugin = new CommandPlugin(_appSettings);
-            _phonePlugin = new PhonePlugin(_connectionManager);
+            _phonePlugin = new PhonePlugin();
             _findPhonePlugin = new FindPhonePlugin(_connectionManager);
             _screenshotPlugin = new ScreenshotPlugin(_fileTransferManager);
             _screenSharePlugin = new ScreenSharePlugin(_tlsManager);
@@ -117,7 +116,7 @@ namespace LinkDeck.App
             _pingPlugin = new PingPlugin(_connectionManager);
 
             // 7. Register plugins in PluginManager
-            _pluginManager = new PluginManager(_appSettings, _deviceStore);
+            _pluginManager = new PluginManager();
             _pluginManager.RegisterPlugin(_mediaPlugin);
             _pluginManager.RegisterPlugin(_volumePlugin);
             _pluginManager.RegisterPlugin(_clipboardPlugin);
@@ -187,23 +186,6 @@ namespace LinkDeck.App
             }
         }
 
-        private void MigrateScreenShareCapability()
-        {
-            if (_appSettings.Data.ScreenShareCapabilityMigrationComplete) return;
-
-            if (!_appSettings.Data.EnabledPlugins.Contains("screen", StringComparer.OrdinalIgnoreCase))
-                _appSettings.Data.EnabledPlugins.Add("screen");
-
-            foreach (var device in _deviceStore.GetAll())
-            {
-                if (device.EnabledPlugins.Count == 0 || device.EnabledPlugins.Contains("screen", StringComparer.OrdinalIgnoreCase))
-                    continue;
-                _deviceStore.SaveDevice(device with { EnabledPlugins = device.EnabledPlugins.Append("screen").ToList() });
-            }
-
-            _appSettings.Data.ScreenShareCapabilityMigrationComplete = true;
-            _appSettings.Save();
-        }
 
         private ContextMenuStrip BuildContextMenu()
         {
@@ -292,25 +274,25 @@ namespace LinkDeck.App
             _discoveryManager.DeviceDiscovered += dev =>
             {
                 var paired = _pairingManager.GetPairedDevice(dev.DeviceId);
-                if (paired != null && !_connectionManager.GetActiveConnections().ContainsKey(dev.DeviceId))
+                if (paired?.ConnectionPaused == false && !_connectionManager.GetActiveConnections().ContainsKey(dev.DeviceId))
                 {
                     _ = _connectionManager.ConnectToDeviceAsync(dev.Host, dev.Port, paired.CertFingerprint);
                 }
             };
 
-            _pairingManager.PairingRequested += (devId, devName, code) =>
+            _connectionManager.PairingRequested += request =>
             {
-                PostToUi(() => ShowPairingDialog(devId, devName, code));
+                PostToUi(() => ShowPairingDialog(request));
             };
 
-            _phonePlugin.IncomingCallChanged += call =>
+            _phonePlugin.IncomingCallChanged += (source, call) =>
             {
                 if (call != null && call.EventState == "ringing")
                 {
                     PostToUi(() =>
                     {
-                        string primaryDevId = _connectionManager.GetActiveConnections().Keys.FirstOrDefault() ?? "";
-                        var popup = new NotificationPopup(_phonePlugin, primaryDevId, call.Name, call.Number, isCall: true);
+                        if (!PhonePlugin.CanReceive(source)) return;
+                        var popup = new NotificationPopup(_phonePlugin, source, call.Name, call.Number, isCall: true);
                         popup.Show();
                     });
                 }
@@ -332,6 +314,7 @@ namespace LinkDeck.App
 
         private void HandleScreenShareRequest(DeviceConnection connection, string direction, int port, int sourceWidth, int sourceHeight)
         {
+            if (!ScreenSharePlugin.CanShare(connection)) return;
             if (direction == "pc_to_phone")
             {
                 var result = MessageBox.Show(
@@ -340,7 +323,15 @@ namespace LinkDeck.App
                     MessageBoxButtons.YesNo,
                     MessageBoxIcon.Warning);
                 if (result == DialogResult.Yes)
-                    _screenSharePlugin.AcceptPcShare(connection, port, allowPhoneInput: true);
+                {
+                    if (!ScreenSharePlugin.CanShare(connection)) return;
+                    try { _screenSharePlugin.AcceptPcShare(connection, port, allowPhoneInput: true); }
+                    catch (Exception ex)
+                    {
+                        FileLogger.Warning("ScreenShare", $"Screen request ended: {ex.Message}");
+                        _screenSharePlugin.RejectShare(connection);
+                    }
+                }
                 else
                     _screenSharePlugin.RejectShare(connection);
                 return;
@@ -454,21 +445,25 @@ namespace LinkDeck.App
             }
         }
 
-        private void ShowPairingDialog(string deviceId, string deviceName, string code)
+        private void ShowPairingDialog(PairingRequest request)
         {
+            if (!_connectionManager.IsCurrentRequest(request)) return;
             _notifyIcon.Icon = _iconPairing;
             _activePairingForm?.Close();
-            _activePairingForm = new PairingForm(_pairingManager, deviceId, deviceName, code);
+            using var dialog = new PairingForm(request, () => _connectionManager.IsCurrentRequest(request));
+            _activePairingForm = dialog;
 
-            if (_activePairingForm.ShowDialog() == DialogResult.OK)
+            if (dialog.ShowDialog() == DialogResult.OK)
             {
-                _connectionManager.AcceptPairing(deviceId, deviceName);
+                if (!_connectionManager.AcceptPairing(request))
+                    _notifyIcon.ShowBalloonTip(3000, "Pairing expired", "Start pairing again on your phone.", ToolTipIcon.Warning);
             }
             else
             {
-                _connectionManager.RejectPairing(deviceId, "User rejected pairing");
+                _connectionManager.RejectPairing(request, "Pairing declined or expired");
             }
 
+            if (ReferenceEquals(_activePairingForm, dialog)) _activePairingForm = null;
             UpdateTrayStatus();
         }
 
@@ -481,7 +476,8 @@ namespace LinkDeck.App
                     _deviceStore,
                     _connectionManager,
                     _pingPlugin,
-                    _pluginManager
+                    _pluginManager,
+                    _discoveryManager
                 );
             }
             _settingsForm.Show();
@@ -510,7 +506,7 @@ namespace LinkDeck.App
 
             using var form = new PhoneDataForm(
                 _phonePlugin,
-                active.Key,
+                active.Value,
                 active.Value.RemoteDeviceName ?? "Phone");
             form.ShowDialog();
         }
@@ -582,7 +578,11 @@ namespace LinkDeck.App
             if (ofd.ShowDialog() == DialogResult.OK)
             {
                 _notifyIcon.ShowBalloonTip(3000, "Sending File", $"Sending {Path.GetFileName(ofd.FileName)}...", ToolTipIcon.Info);
-                await _filePlugin.SendFileToPhoneAsync(devId, ofd.FileName);
+                try { await _filePlugin.SendFileToPhoneAsync(devId, ofd.FileName); }
+                catch (UnauthorizedAccessException ex)
+                {
+                    _notifyIcon.ShowBalloonTip(3000, "File not sent", ex.Message, ToolTipIcon.Warning);
+                }
             }
         }
 

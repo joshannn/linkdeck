@@ -1,16 +1,19 @@
 package com.linkdeck.tile
 
+import android.app.PendingIntent
+import android.content.Intent
 import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import android.widget.Toast
 import androidx.annotation.RequiresApi
+import com.linkdeck.MainActivity
 import com.linkdeck.service.LinkDeckService
 import com.linkdeck.util.Logger
 
 /**
- * Quick Settings Tile allowing instant transmission of Android clipboard to PC,
- * bypassing Android 10+ background clipboard reading restrictions.
+ * Starts the foreground activity from a user-invoked tile action so Android allows
+ * LinkDeck to read the clipboard before sending it to the paired PC.
  */
 @RequiresApi(Build.VERSION_CODES.N)
 class ClipboardTileService : TileService() {
@@ -28,19 +31,28 @@ class ClipboardTileService : TileService() {
 
     override fun onClick() {
         super.onClick()
-        val service = LinkDeckService.instance
-        if (service == null) {
-            Toast.makeText(this, "LinkDeck service not running", Toast.LENGTH_SHORT).show()
-            return
+        val intent = Intent(this, MainActivity::class.java).apply {
+            action = LinkDeckService.ACTION_SEND_CLIPBOARD
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         }
-
-        val clipboardPlugin = service.pluginManager.getPlugin("clipboard") as? com.linkdeck.plugins.ClipboardPlugin
-        if (clipboardPlugin != null) {
-            clipboardPlugin.sendCurrentClipboard()
-            Toast.makeText(this, "Clipboard sent to PC", Toast.LENGTH_SHORT).show()
-            Logger.i("ClipboardTile", "Sent clipboard to PC via Quick Settings tile")
-        } else {
-            Toast.makeText(this, "Clipboard plugin unavailable", Toast.LENGTH_SHORT).show()
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                val pendingIntent = PendingIntent.getActivity(
+                    this,
+                    1,
+                    intent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                startActivityAndCollapse(pendingIntent)
+            } else {
+                @Suppress("DEPRECATION")
+                startActivityAndCollapse(intent)
+            }
+            Toast.makeText(this, "Opening LinkDeck to send clipboard", Toast.LENGTH_SHORT).show()
+            Logger.i("ClipboardTile", "Opened LinkDeck for a foreground clipboard send")
+        } catch (e: Exception) {
+            Toast.makeText(this, "Could not open LinkDeck", Toast.LENGTH_SHORT).show()
+            Logger.w("ClipboardTile", "Could not launch LinkDeck for clipboard send: ${e.message}")
         }
     }
 }

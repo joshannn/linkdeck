@@ -72,7 +72,7 @@ namespace LinkDeck.Core.Plugins
                     sourceStream: ms,
                     totalBytes: length,
                     fileName: "screenshot.jpg",
-                    expectedPeerFingerprint: connection.RemoteFingerprint
+                    peer: connection, packetType: PacketTypes.ScreenshotResult
                 ).ConfigureAwait(false);
 
                 var body = JsonSerializer.SerializeToElement(new

@@ -3,41 +3,89 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
-using System.Threading;
-using System.Threading.Tasks;
 using LinkDeck.Core.Config;
-using LinkDeck.Core.Logging;
 
 namespace LinkDeck.Core.Protocol
 {
-    public enum PairingStatus
+    // Windows is the responder. Only a local decision can authorize a new peer.
+    public sealed class PairingRequest
     {
-        Idle,
-        IncomingRequest,
-        OutgoingRequest,
-        Paired,
-        Failed
+        internal PairingRequest(IPairingPeer peer, string id, string fingerprint, string localFingerprint, TimeProvider clock)
+        {
+            Peer = peer;
+            DeviceId = id;
+            DeviceName = peer.RemoteDeviceName ?? "Phone";
+            Fingerprint = fingerprint;
+            Code = PairingManager.ComputePairingCode(localFingerprint, fingerprint);
+            _clock = clock;
+            _started = clock.GetTimestamp();
+        }
+
+        private readonly TimeProvider _clock;
+        private readonly long _started;
+        internal IPairingPeer Peer { get; }
+        internal string Fingerprint { get; }
+        public string DeviceId { get; }
+        public string DeviceName { get; }
+        public string Code { get; }
+        public TimeSpan Remaining => TimeSpan.FromMilliseconds(Packet.PairingTimeoutMs) - _clock.GetElapsedTime(_started);
     }
 
-    /// <summary>
-    /// Handles pairing negotiation, confirmation code derivation, 60s timeout,
-    /// and paired device persistence.
-    /// </summary>
+    internal interface IPairingPeer
+    {
+        string? RemoteDeviceId { get; }
+        string? RemoteDeviceName { get; }
+        string? RemoteFingerprint { get; }
+        DeviceConnectionState State { get; }
+    }
+
+    // The connection manager serializes these transitions with pending connection changes.
+    internal sealed class PairingConsent(TimeProvider clock)
+    {
+        private PairingRequest? _current;
+
+        internal PairingRequest? Receive(string packetType, IPairingPeer peer, string localFingerprint)
+        {
+            if (packetType != PacketTypes.PairRequest) return null;
+            var id = peer.RemoteDeviceId;
+            var fingerprint = peer.RemoteFingerprint;
+            if (peer.State != DeviceConnectionState.Connected || string.IsNullOrWhiteSpace(id) ||
+                string.IsNullOrWhiteSpace(fingerprint)) return null;
+
+            if (_current != null && _current.Remaining > TimeSpan.Zero) return null;
+            return _current = new PairingRequest(peer, id, fingerprint, localFingerprint, clock);
+        }
+
+        internal bool IsCurrent(PairingRequest request) => ReferenceEquals(request, _current) &&
+            request.Remaining > TimeSpan.Zero && request.Peer.State == DeviceConnectionState.Connected;
+
+        internal bool TryApprove(PairingRequest request, IPairingPeer peer)
+        {
+            if (!IsCurrent(request) || !ReferenceEquals(peer, request.Peer) ||
+                request.DeviceId != peer.RemoteDeviceId ||
+                !string.Equals(request.Fingerprint, peer.RemoteFingerprint, StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            _current = null;
+            return true;
+        }
+
+        internal bool Reject(PairingRequest request)
+        {
+            if (!ReferenceEquals(request, _current)) return false;
+            _current = null;
+            return true;
+        }
+
+        internal void Disconnect(IPairingPeer peer)
+        {
+            if (ReferenceEquals(_current?.Peer, peer)) _current = null;
+        }
+    }
+
     public class PairingManager
     {
         private readonly DeviceStore _deviceStore;
-        private CancellationTokenSource? _timeoutCts;
-        private readonly object _lock = new();
-
-        public PairingStatus Status { get; private set; } = PairingStatus.Idle;
-        public string? ActiveDeviceId { get; private set; }
-        public string? ActiveDeviceName { get; private set; }
-        public string? ActiveCode { get; private set; }
-
-        public event Action<string, string, string>? PairingRequested; // deviceId, deviceName, 6-digit code
-        public event Action<PairedDevice>? PairingCompleted;
-        public event Action<string>? PairingFailed;
-        public event Action<string>? DeviceUnpaired;
 
         public PairingManager(DeviceStore deviceStore)
         {
@@ -70,123 +118,30 @@ namespace LinkDeck.Core.Protocol
 
         public IReadOnlyList<PairedDevice> GetAllPairedDevices() => _deviceStore.GetAll();
 
-        public void HandleIncomingPairRequest(string deviceId, string deviceName, string localFingerprint, string remoteFingerprint)
+        internal void SaveApprovedDevice(PairingRequest request)
         {
-            lock (_lock)
+            _deviceStore.SaveDevice(new PairedDevice
             {
-                var code = ComputePairingCode(localFingerprint, remoteFingerprint);
-                Status = PairingStatus.IncomingRequest;
-                ActiveDeviceId = deviceId;
-                ActiveDeviceName = deviceName;
-                ActiveCode = code;
+                DeviceId = request.DeviceId,
+                DeviceName = request.DeviceName,
+                CertFingerprint = request.Fingerprint.Trim().ToLowerInvariant(),
+                EnabledPlugins = FeatureAccess.LegacyDefaults.ToList(),
+                SendPlugins = FeatureAccess.LegacyDefaults.ToList()
+            });
+        }
 
-                StartTimeoutTimer("Incoming pairing request timed out after 60 seconds");
-
-                FileLogger.Info("PairingManager", $"Incoming pair request from {deviceName} ({deviceId}), code: {code}");
-                PairingRequested?.Invoke(deviceId, deviceName, code);
+        internal void MarkSeen(string deviceId)
+        {
+            try { _deviceStore.UpdateLastSeen(deviceId); }
+            catch (Exception ex) when (ex is System.IO.IOException or UnauthorizedAccessException)
+            {
+                Logging.FileLogger.Warning("PairingManager", "Could not update device last seen time");
             }
         }
 
-        public void StartOutgoingPairing(string deviceId, string deviceName, string localFingerprint, string remoteFingerprint)
-        {
-            lock (_lock)
-            {
-                var code = ComputePairingCode(localFingerprint, remoteFingerprint);
-                Status = PairingStatus.OutgoingRequest;
-                ActiveDeviceId = deviceId;
-                ActiveDeviceName = deviceName;
-                ActiveCode = code;
+        internal bool SetPaused(PairedDevice device, bool paused) => _deviceStore.SetPaused(device, paused);
+        internal bool Forget(PairedDevice device) => _deviceStore.RemoveDevice(device.DeviceId, device.CertFingerprint);
 
-                StartTimeoutTimer("Outgoing pairing request timed out after 60 seconds");
-
-                FileLogger.Info("PairingManager", $"Outgoing pair request to {deviceName} ({deviceId}), code: {code}");
-                PairingRequested?.Invoke(deviceId, deviceName, code);
-            }
-        }
-
-        public void ConfirmPairing(string deviceId, string deviceName, string remoteFingerprint, string? macAddress = null, IEnumerable<string>? plugins = null)
-        {
-            lock (_lock)
-            {
-                CancelTimeout();
-
-                var device = new PairedDevice
-                {
-                    DeviceId = deviceId,
-                    DeviceName = deviceName,
-                    CertFingerprint = remoteFingerprint.Trim().ToLowerInvariant(),
-                    MacAddress = macAddress,
-                    LastSeen = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                    EnabledPlugins = plugins?.ToList() ?? new List<string>()
-                };
-
-                _deviceStore.SaveDevice(device);
-                Status = PairingStatus.Paired;
-                FileLogger.Info("PairingManager", $"Pairing confirmed and stored for {deviceName} ({deviceId})");
-                PairingCompleted?.Invoke(device);
-            }
-        }
-
-        public void RejectPairing(string reason = "User rejected pairing")
-        {
-            lock (_lock)
-            {
-                CancelTimeout();
-                Status = PairingStatus.Failed;
-                FileLogger.Info("PairingManager", $"Pairing rejected: {reason}");
-                PairingFailed?.Invoke(reason);
-            }
-        }
-
-        public void Unpair(string deviceId)
-        {
-            lock (_lock)
-            {
-                _deviceStore.RemoveDevice(deviceId);
-                DeviceUnpaired?.Invoke(deviceId);
-            }
-        }
-
-        public void Reset()
-        {
-            lock (_lock)
-            {
-                CancelTimeout();
-                Status = PairingStatus.Idle;
-                ActiveDeviceId = null;
-                ActiveDeviceName = null;
-                ActiveCode = null;
-            }
-        }
-
-        private void StartTimeoutTimer(string timeoutMessage)
-        {
-            CancelTimeout();
-            _timeoutCts = new CancellationTokenSource();
-            var token = _timeoutCts.Token;
-
-            Task.Delay(Packet.PairingTimeoutMs, token).ContinueWith(t =>
-            {
-                if (!t.IsCanceled)
-                {
-                    lock (_lock)
-                    {
-                        if (Status == PairingStatus.IncomingRequest || Status == PairingStatus.OutgoingRequest)
-                        {
-                            Status = PairingStatus.Failed;
-                            FileLogger.Warning("PairingManager", timeoutMessage);
-                            PairingFailed?.Invoke(timeoutMessage);
-                        }
-                    }
-                }
-            }, TaskScheduler.Default);
-        }
-
-        private void CancelTimeout()
-        {
-            _timeoutCts?.Cancel();
-            _timeoutCts?.Dispose();
-            _timeoutCts = null;
-        }
+        public void Unpair(string deviceId) => _deviceStore.RemoveDevice(deviceId);
     }
 }

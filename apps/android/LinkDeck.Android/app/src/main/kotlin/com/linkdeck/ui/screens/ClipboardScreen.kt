@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -46,11 +47,78 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.linkdeck.plugins.ClipboardPlugin
+import com.linkdeck.plugins.ClipboardResult
+import com.linkdeck.protocol.DeviceConnection
+import com.linkdeck.protocol.PacketType
+import com.linkdeck.protocol.PairedDevice
 import com.linkdeck.service.LinkDeckService
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+
+private fun unavailableReason(device: PairedDevice?, peer: DeviceConnection?): String? = when {
+    device == null -> "Pair this PC first"
+    device.connectionPaused -> "Paused — resume in Privacy"
+    "clipboard" !in device.sendPlugins -> "Sending disabled in Privacy"
+    peer == null -> "Offline — waiting for connection"
+    !peer.allows(PacketType.CLIPBOARD_CONTENT, true) -> "Waiting for authorization"
+    else -> null
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun ClipboardTargetScreen(
+    service: LinkDeckService?,
+    plugin: ClipboardPlugin?,
+    sharedText: String?,
+    onFinished: () -> Unit
+) {
+    val context = LocalContext.current
+    BackHandler(onBack = onFinished)
+    Scaffold(topBar = {
+        TopAppBar(
+            title = { Text(if (sharedText == null) "Send clipboard text" else "Send shared text") },
+            navigationIcon = {
+                IconButton(onClick = onFinished) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Cancel")
+                }
+            }
+        )
+    }) { padding ->
+        Column(Modifier.padding(padding).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            if (service == null || plugin == null) {
+                Text("Starting LinkDeck…")
+                return@Column
+            }
+            val devices by service.pairingManager.pairedDevices.collectAsState()
+            val connections by service.connectionManager.activeConnections.collectAsState()
+            Text(if (devices.isEmpty()) "Pair a PC to send text." else "Choose one PC to send to.")
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(devices, key = { it.deviceId }) { device ->
+                    val peer = connections[device.deviceId]
+                    val reason = unavailableReason(device, peer)
+                    OutlinedButton(
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = reason == null,
+                        onClick = {
+                            val result = plugin.sendTo(device.deviceId, peer, sharedText)
+                            Toast.makeText(context, result.message, Toast.LENGTH_SHORT).show()
+                            if (result == ClipboardResult.QUEUED) onFinished()
+                        }
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(device.deviceName)
+                            Text(device.deviceId, style = MaterialTheme.typography.bodySmall)
+                            if (reason != null) Text(reason, style = MaterialTheme.typography.bodySmall)
+                        }
+                        if (reason == null) Icon(Icons.Default.Upload, contentDescription = "Send")
+                    }
+                }
+            }
+        }
+    }
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -61,10 +129,23 @@ fun ClipboardScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val clipPlugin = remember(service) { service?.pluginManager?.getPlugin("clipboard") as? ClipboardPlugin }
+    val ready by service?.isReadyFlow?.collectAsState() ?: remember { mutableStateOf(false) }
+    if (service == null || !ready) {
+        Text("Starting LinkDeck…", modifier = Modifier.padding(32.dp))
+        return
+    }
+    val devices by service.pairingManager.pairedDevices.collectAsState()
+    val connections by service.connectionManager.activeConnections.collectAsState()
+    val device = devices.find { it.deviceId == deviceId }
+    val peer = connections[deviceId]
+    val reason = unavailableReason(device, peer)
+    val clipPlugin = remember(service) { service.pluginManager.getPlugin("clipboard") as? ClipboardPlugin }
+    fun send(text: String? = null) {
+        val result = clipPlugin?.sendTo(deviceId, peer, text) ?: ClipboardResult.FAILED
+        Toast.makeText(context, result.message, Toast.LENGTH_SHORT).show()
+    }
     val history by clipPlugin?.historyFlow?.collectAsState() ?: remember { mutableStateOf(emptyList()) }
-    val autoSync by service?.preferences?.autoClipboardFlow?.collectAsState(initial = true)
-        ?: remember { mutableStateOf(false) }
+    val autoSync by service.preferences.autoClipboardFlow.collectAsState(initial = false)
 
     val timeFormat = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
 
@@ -87,15 +168,15 @@ fun ClipboardScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            Text(device?.deviceName ?: deviceId, style = MaterialTheme.typography.titleMedium)
+            if (reason != null) Text(reason)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Button(
-                    onClick = {
-                        clipPlugin?.sendCurrentClipboard(deviceId)
-                        Toast.makeText(context, "Sent phone clipboard to PC", Toast.LENGTH_SHORT).show()
-                    },
+                    enabled = reason == null,
+                    onClick = { send() },
                     modifier = Modifier.weight(1f)
                 ) {
                     Icon(Icons.Default.Upload, null)
@@ -105,8 +186,8 @@ fun ClipboardScreen(
 
                 OutlinedButton(
                     onClick = {
-                        clipPlugin?.requestPcClipboard(deviceId)
-                        Toast.makeText(context, "Requested PC clipboard", Toast.LENGTH_SHORT).show()
+                        val queued = clipPlugin?.requestPcClipboard(peer) == true
+                        Toast.makeText(context, if (queued) "Request queued" else "PC unavailable or access denied", Toast.LENGTH_SHORT).show()
                     },
                     modifier = Modifier.weight(1f)
                 ) {
@@ -122,9 +203,9 @@ fun ClipboardScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("Auto two-way sync", style = MaterialTheme.typography.titleSmall)
+                    Text("Auto-sync while LinkDeck is open", style = MaterialTheme.typography.titleSmall)
                     Text(
-                        "Android 10+ limits background clipboard reads; use Quick Settings tile or Send to PC button when backgrounded.",
+                        "Auto-sync sends to all permitted PCs while LinkDeck has focus. Use the notification or Quick Settings tile to choose one PC.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -132,7 +213,7 @@ fun ClipboardScreen(
                 Switch(
                     checked = autoSync,
                     onCheckedChange = { enabled ->
-                        scope.launch { service?.preferences?.setAutoClipboard(enabled) }
+                        scope.launch { service.preferences.setAutoClipboard(enabled) }
                     }
                 )
             }
@@ -155,10 +236,7 @@ fun ClipboardScreen(
                         Card(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable {
-                                    clipPlugin?.sendTextToPc(deviceId, item.text)
-                                    Toast.makeText(context, "Re-sent to PC", Toast.LENGTH_SHORT).show()
-                                }
+                                .clickable(enabled = reason == null) { send(item.text) }
                         ) {
                             Row(
                                 modifier = Modifier.padding(12.dp),

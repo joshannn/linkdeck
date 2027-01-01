@@ -11,18 +11,11 @@ import com.linkdeck.protocol.Packet
 import com.linkdeck.protocol.PacketType
 import com.linkdeck.util.AppPreferences
 import com.linkdeck.util.Logger
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.launch
 import kotlinx.serialization.json.booleanOrNull
-import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.put
 import java.util.concurrent.ConcurrentLinkedQueue
 
 data class AndroidClipboardItem(val text: String, val timestamp: Long, val isFromPc: Boolean)
@@ -45,13 +38,23 @@ class ClipboardPlugin(
 
     private val clipboardManager = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    // Installed only by the resumed activity. Check actual window focus again on every read.
+    internal var foreground: (() -> Boolean)? = null
+    internal var choosingTarget = false
+    internal var autoSync = false
+    private val sender = ClipboardSender(
+        foreground = { foreground?.invoke() == true },
+        current = { connectionManager.activeConnections.value[it] },
+        permitted = { it.allows(PacketType.CLIPBOARD_CONTENT, true) },
+        enqueue = { peer, packet -> peer.send(packet) },
+        now = { android.os.SystemClock.elapsedRealtime() }
+    )
 
     private val historyQueue = ConcurrentLinkedQueue<AndroidClipboardItem>()
     private val _historyFlow = MutableStateFlow<List<AndroidClipboardItem>>(emptyList())
     val historyFlow: StateFlow<List<AndroidClipboardItem>> = _historyFlow.asStateFlow()
 
-    @Volatile private var lastReceivedText: String? = null
+    private var lastReceivedText: String? = null
 
     private val clipChangedListener = ClipboardManager.OnPrimaryClipChangedListener {
         handleLocalClipboardChanged()
@@ -69,57 +72,64 @@ class ClipboardPlugin(
         Logger.d("ClipboardPlugin", "Clipboard plugin initialized")
     }
 
-    /** Read immediately from the clipboard callback while Android still permits foreground access. */
-    private fun handleLocalClipboardChanged() {
-        try {
-            val clip = clipboardManager.primaryClip
-            val text = if (clip != null && clip.itemCount > 0) {
-                clip.getItemAt(0).coerceToText(context)?.toString().orEmpty()
-            } else ""
-            if (text.isEmpty()) return
-
-            // A PC-originated write fires the same listener. Consume the echo marker once so
-            // a later user copy of the same text can still sync back to the PC.
-            if (text == lastReceivedText) {
-                lastReceivedText = null
-                return
+    private fun readText(): ClipboardText? {
+        return try {
+            val clip = clipboardManager.primaryClip ?: return null
+            if (clip.itemCount == 0) return null
+            val description = clip.description
+            if (description.extras?.getBoolean("android.content.extra.IS_SENSITIVE") == true) {
+                return ClipboardText("", description.timestamp, sensitive = true)
             }
-            lastReceivedText = null
-
-            scope.launch {
-                val autoEnabled = try { preferences.autoClipboardFlow.first() } catch (_: Exception) { false }
-                if (autoEnabled) sendTextToPc(null, text)
-            }
-        } catch (e: Exception) {
-            Logger.w("ClipboardPlugin", "Could not read changed clipboard (Android may restrict background access): ${e.message}")
+            // Never dereference content URIs or stringify intents for a text send.
+            ClipboardText(clip.getItemAt(0).text?.toString().orEmpty(), description.timestamp)
+        } catch (_: Exception) {
+            null
         }
+    }
+
+    internal fun handleLocalClipboardChanged() {
+        if (choosingTarget || !autoSync || foreground?.invoke() != true) return
+        val peers = connectionManager.activeConnections.value
+        if (peers.values.none { it.allows(PacketType.CLIPBOARD_CONTENT, true) }) return
+        val clip = readText() ?: return
+        if (clip.sensitive || clip.text.isEmpty() || clip.text == lastReceivedText) return
+        lastReceivedText = null
+        var queued = false
+        for ((id, peer) in peers) {
+            if (sender.send(id, peer, ClipboardSource.AUTO) { clip } == ClipboardResult.QUEUED) queued = true
+        }
+        if (queued) recordHistory(clip.text, isFromPc = false)
     }
 
     override suspend fun handlePacket(connection: DeviceConnection, packet: Packet) {
         when (packet.type) {
             PacketType.CLIPBOARD_CONTENT -> {
-                receiveContentFromPc(packet)
+                receiveContentFromPc(connection, packet)
             }
             PacketType.CLIPBOARD_REQUEST -> {
-                sendCurrentClipboard(connection.remoteDeviceId ?: "")
+                mainHandler.post {
+                    if (!choosingTarget && connection.allows(PacketType.CLIPBOARD_REQUEST, false)) {
+                        sendTo(connection.remoteDeviceId ?: return@post, connection)
+                    }
+                }
             }
         }
     }
 
-    private fun receiveContentFromPc(packet: Packet) {
+    private fun receiveContentFromPc(connection: DeviceConnection, packet: Packet) {
         val body = packet.body
         val isImage = body["isImage"]?.jsonPrimitive?.booleanOrNull ?: false
         if (!isImage) {
             val text = body["text"]?.jsonPrimitive?.content ?: return
             if (text.isNotEmpty()) {
-                lastReceivedText = text
-                recordHistory(text, isFromPc = true)
-
                 // Copy to Android clipboard on UI thread
                 mainHandler.post {
                     try {
+                        if (!connection.allows(PacketType.CLIPBOARD_CONTENT, false)) return@post
                         val clip = ClipData.newPlainText("LinkDeck", text)
+                        lastReceivedText = text
                         clipboardManager.setPrimaryClip(clip)
+                        recordHistory(text, isFromPc = true)
                         Logger.i("ClipboardPlugin", "Copied PC clipboard to phone (${text.length} chars)")
                     } catch (e: Exception) {
                         Logger.w("ClipboardPlugin", "Failed to set phone clipboard: ${e.message}")
@@ -129,47 +139,21 @@ class ClipboardPlugin(
         }
     }
 
-    fun sendCurrentClipboard(targetDeviceId: String? = null, ignoreDuplicateToReceived: Boolean = false) {
-        mainHandler.post {
-            try {
-                val clip = clipboardManager.primaryClip
-                if (clip != null && clip.itemCount > 0) {
-                    val text = clip.getItemAt(0).coerceToText(context)?.toString() ?: ""
-                    if (text.isNotEmpty()) {
-                        if (ignoreDuplicateToReceived && text == lastReceivedText) {
-                            lastReceivedText = null
-                        } else {
-                            lastReceivedText = null
-                            sendTextToPc(targetDeviceId, text)
-                        }
-                    }
-                }
-            } catch (e: Exception) {
-                Logger.w("ClipboardPlugin", "Could not read clipboard (background restriction): ${e.message}")
-            }
+    internal fun sendTo(id: String, selected: DeviceConnection?, text: String? = null): ClipboardResult {
+        var content: ClipboardText? = null
+        val source = if (text == null) ClipboardSource.CURRENT else ClipboardSource.PROVIDED
+        val result = sender.send(id, selected, source) {
+            val clip = if (text == null) readText() else ClipboardText(text, 0L)
+            content = clip
+            clip
         }
+        if (result == ClipboardResult.QUEUED) content?.let { recordHistory(it.text, isFromPc = false) }
+        return result
     }
 
-    fun sendTextToPc(targetDeviceId: String? = null, text: String) {
-        if (text.isEmpty()) return
-        recordHistory(text, isFromPc = false)
-
-        val body = buildJsonObject {
-            put("text", text)
-            put("isImage", false)
-        }
-
-        if (!targetDeviceId.isNullOrEmpty()) {
-            connectionManager.send(targetDeviceId, Packet(type = PacketType.CLIPBOARD_CONTENT, body = body))
-        } else {
-            connectionManager.broadcast(Packet(type = PacketType.CLIPBOARD_CONTENT, body = body))
-        }
-        Logger.i("ClipboardPlugin", "Sent clipboard text to PC (${text.length} chars)")
-    }
-
-    fun requestPcClipboard(deviceId: String) {
-        connectionManager.send(deviceId, Packet(type = PacketType.CLIPBOARD_REQUEST))
-    }
+    internal fun requestPcClipboard(peer: DeviceConnection?): Boolean =
+        peer != null && peer.allows(PacketType.CLIPBOARD_CONTENT, false) &&
+            peer.send(Packet(type = PacketType.CLIPBOARD_REQUEST))
 
     private fun recordHistory(text: String, isFromPc: Boolean) {
         val item = AndroidClipboardItem(text, System.currentTimeMillis(), isFromPc)

@@ -2,19 +2,20 @@ using System;
 using System.Drawing;
 using System.Windows.Forms;
 using LinkDeck.Core.Plugins;
+using LinkDeck.Core.Protocol;
 
 namespace LinkDeck.App.Forms
 {
     public partial class NotificationPopup : Form
     {
         private readonly PhonePlugin _phonePlugin;
-        private readonly string _deviceId;
+        private readonly DeviceConnection _source;
 
-        public NotificationPopup(PhonePlugin phonePlugin, string deviceId, string title, string subtitle, bool isCall)
+        public NotificationPopup(PhonePlugin phonePlugin, DeviceConnection source, string title, string subtitle, bool isCall)
         {
             InitializeComponent();
             _phonePlugin = phonePlugin ?? throw new ArgumentNullException(nameof(phonePlugin));
-            _deviceId = deviceId;
+            _source = source;
 
             lblHeader.Text = isCall ? "INCOMING CALL" : "PHONE NOTIFICATION";
             lblHeader.ForeColor = isCall ? Color.FromArgb(46, 125, 50) : Color.FromArgb(25, 118, 210);
@@ -35,13 +36,13 @@ namespace LinkDeck.App.Forms
 
         private void btnMute_Click(object? sender, EventArgs e)
         {
-            _phonePlugin.MuteCallRinger(_deviceId);
+            _phonePlugin.MuteCallRinger(_source);
             btnMute.Enabled = false;
         }
 
         private void btnReject_Click(object? sender, EventArgs e)
         {
-            _phonePlugin.RejectCall(_deviceId);
+            _phonePlugin.RejectCall(_source);
             Close();
         }
 

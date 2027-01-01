@@ -217,7 +217,7 @@ namespace LinkDeck.Core.Plugins
                 sourceStream: ms,
                 totalBytes: artBytes.Length,
                 fileName: "album_art.jpg",
-                expectedPeerFingerprint: connection.RemoteFingerprint
+                peer: connection, packetType: PacketTypes.MediaAlbumArt
             ).ConfigureAwait(false);
 
             connection.Send(new Packet

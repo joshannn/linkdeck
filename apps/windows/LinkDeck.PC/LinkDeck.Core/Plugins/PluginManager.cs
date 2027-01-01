@@ -3,7 +3,6 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
-using LinkDeck.Core.Config;
 using LinkDeck.Core.Logging;
 using LinkDeck.Core.Protocol;
 
@@ -19,14 +18,6 @@ namespace LinkDeck.Core.Plugins
     public class PluginManager
     {
         private readonly ConcurrentDictionary<string, IPlugin> _plugins = new(StringComparer.OrdinalIgnoreCase);
-        private readonly AppSettings _appSettings;
-        private readonly DeviceStore _deviceStore;
-
-        public PluginManager(AppSettings appSettings, DeviceStore deviceStore)
-        {
-            _appSettings = appSettings ?? throw new ArgumentNullException(nameof(appSettings));
-            _deviceStore = deviceStore ?? throw new ArgumentNullException(nameof(deviceStore));
-        }
 
         public void RegisterPlugin(IPlugin plugin)
         {
@@ -73,21 +64,8 @@ namespace LinkDeck.Core.Plugins
                 return;
             }
 
-            // Check if plugin is enabled globally in settings
-            if (!_appSettings.Data.EnabledPlugins.Contains(matchingPlugin.Name, StringComparer.OrdinalIgnoreCase))
-            {
-                FileLogger.Debug("PluginManager", $"Plugin {matchingPlugin.Name} is disabled globally in settings. Dropping packet.");
-                return;
-            }
-
-            // Check if plugin is enabled for this specific paired device
-            var paired = _deviceStore.Get(deviceId);
-            if (paired != null && paired.EnabledPlugins.Count > 0 &&
-                !paired.EnabledPlugins.Contains(matchingPlugin.Name, StringComparer.OrdinalIgnoreCase))
-            {
-                FileLogger.Debug("PluginManager", $"Plugin {matchingPlugin.Name} is disabled for device {deviceId}. Dropping packet.");
-                return;
-            }
+            // Recheck ownership and permissions when a queued handler actually runs.
+            if (!connection.Allows(packet.Type, sending: false)) return;
 
             try
             {

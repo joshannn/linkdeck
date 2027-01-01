@@ -29,6 +29,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -70,6 +71,16 @@ class ScreenSharePlugin(
 
     private val lock = Any()
     private var session: Session? = null
+    private val _owner = MutableStateFlow<String?>(null)
+    val owner = _owner.asStateFlow()
+
+    private fun permitted(connection: DeviceConnection) =
+        connection.allows(PacketType.SCREEN_SHARE_REQUEST, true) &&
+            connection.allows(PacketType.SCREEN_SHARE_ACCEPT, false)
+
+    private fun live(active: Session) = synchronized(lock) {
+        session === active && permitted(active.connection)
+    }
     private val _latestFrame = MutableStateFlow<ScreenFrame?>(null)
     val latestFrame: StateFlow<ScreenFrame?> = _latestFrame.asStateFlow()
     private val _status = MutableStateFlow(ScreenShareStatus.IDLE)
@@ -80,40 +91,47 @@ class ScreenSharePlugin(
     val localInputAllowed: StateFlow<Boolean> = _localInputAllowed.asStateFlow()
 
     override suspend fun initialize() {
-        Logger.i("ScreenShare", "Screen share plugin ready")
+        scope.launch {
+            combine(connectionManager.activeConnections, connectionManager.pairingManager.pairedDevices) { _, _ ->
+                synchronized(lock) { session }
+            }.collect { active ->
+                if (active != null && !live(active)) stopSession(active, false, "Screen access ended")
+            }
+        }
     }
 
     override suspend fun handlePacket(connection: DeviceConnection, packet: Packet) {
+        val active = synchronized(lock) { session } ?: return
+        if (active.connection !== connection || !live(active)) return
         when (packet.type) {
-            PacketType.SCREEN_SHARE_ACCEPT -> handleAccepted(connection, packet)
-            PacketType.SCREEN_SHARE_REJECT -> stopShare(notifyPeer = false, "PC declined screen sharing")
-            PacketType.SCREEN_SHARE_STOP -> stopShare(notifyPeer = false, "Screen sharing stopped by PC")
+            PacketType.SCREEN_SHARE_ACCEPT -> handleAccepted(active, packet)
+            PacketType.SCREEN_SHARE_REJECT -> stopSession(active, false, "PC declined screen sharing")
+            PacketType.SCREEN_SHARE_STOP -> stopSession(active, false, "Screen sharing stopped by PC")
             PacketType.SCREEN_SHARE_CONTROL -> {
                 val allowed = packet.body["allowRemoteInput"]?.jsonPrimitive?.content?.toBooleanStrictOrNull() ?: false
-                synchronized(lock) { session?.peerAllowsInput = allowed }
+                if (active.accepted) active.peerAllowsInput = allowed
                 Logger.i("ScreenShare", "PC remote-input permission: $allowed")
             }
-            PacketType.SCREEN_SHARE_INPUT -> handleRemoteInput(packet)
+            PacketType.SCREEN_SHARE_INPUT -> handleRemoteInput(active, packet)
         }
     }
 
     /** Start viewing a consented PC desktop. The phone opens a TLS listener first. */
     fun requestPcScreen(deviceId: String) {
         val connection = connectionManager.activeConnections.value[deviceId]
-        if (connection == null) {
-            setStatus(ScreenShareStatus.ERROR, "PC is disconnected")
+        if (synchronized(lock) { session != null }) return
+        if (connection == null || !permitted(connection)) {
+            setStatus(ScreenShareStatus.ERROR, "Connect the PC and allow screen sharing in both directions")
             return
         }
         stopShare(notifyPeer = false, "")
         try {
             val listener = createListener(connection.remoteFingerprint)
             val newSession = Session(deviceId, connection, Direction.PC_TO_PHONE, listener = listener)
-            synchronized(lock) { session = newSession }
+            synchronized(lock) { session = newSession; _owner.value = deviceId }
             setStatus(ScreenShareStatus.WAITING_FOR_PC, "Waiting for PC approval…")
-            newSession.receiveJob = scope.launch(Dispatchers.IO) { receiveFrames(newSession) }
             armRequestTimeout(newSession)
-            connectionManager.send(
-                deviceId,
+            if (!connection.send(
                 Packet(
                     type = PacketType.SCREEN_SHARE_REQUEST,
                     body = buildJsonObject {
@@ -121,7 +139,7 @@ class ScreenSharePlugin(
                         put("port", listener.localPort)
                     }
                 )
-            )
+            )) stopSession(newSession, false, "Could not send screen request")
         } catch (e: Exception) {
             Logger.e("ScreenShare", "Could not start PC screen request: ${e.message}", e)
             stopShare(notifyPeer = false, "Could not open a secure video listener")
@@ -131,8 +149,9 @@ class ScreenSharePlugin(
     /** Called only after Android's system screen-capture consent dialog is accepted. */
     fun startPhoneScreen(deviceId: String, resultCode: Int, resultData: Intent) {
         val connection = connectionManager.activeConnections.value[deviceId]
-        if (connection == null) {
-            setStatus(ScreenShareStatus.ERROR, "PC is disconnected")
+        if (synchronized(lock) { session != null }) return
+        if (connection == null || !permitted(connection)) {
+            setStatus(ScreenShareStatus.ERROR, "Connect the PC and allow screen sharing in both directions")
             return
         }
         stopShare(notifyPeer = false, "")
@@ -155,16 +174,15 @@ class ScreenSharePlugin(
             newSession.projectionCallback = object : MediaProjection.Callback() {
                 override fun onStop() {
                     if (synchronized(lock) { session === newSession }) {
-                        stopShare(notifyPeer = true, "Screen capture ended")
+                        stopSession(newSession, true, "Screen capture ended")
                     }
                 }
             }
             projection.registerCallback(newSession.projectionCallback!!, Handler(context.mainLooper))
-            synchronized(lock) { session = newSession }
+            synchronized(lock) { session = newSession; _owner.value = deviceId }
             setStatus(ScreenShareStatus.WAITING_FOR_PC, "Waiting for PC approval…")
             armRequestTimeout(newSession)
-            connectionManager.send(
-                deviceId,
+            if (!connection.send(
                 Packet(
                     type = PacketType.SCREEN_SHARE_REQUEST,
                     body = buildJsonObject {
@@ -173,7 +191,7 @@ class ScreenSharePlugin(
                         put("sourceHeight", metrics.heightPixels)
                     }
                 )
-            )
+            )) stopSession(newSession, false, "Could not send screen request")
         } catch (e: Exception) {
             Logger.e("ScreenShare", "Could not prepare phone screen share: ${e.message}", e)
             try { requestedProjection?.stop() } catch (_: Exception) { }
@@ -184,10 +202,10 @@ class ScreenSharePlugin(
 
     fun setLocalRemoteInputAllowed(allowed: Boolean) {
         val active = synchronized(lock) { session } ?: return
+        if (!active.accepted || !live(active)) return
         active.localAllowsInput = allowed
         _localInputAllowed.value = allowed
-        connectionManager.send(
-            active.deviceId,
+        active.connection.send(
             Packet(
                 type = PacketType.SCREEN_SHARE_CONTROL,
                 body = buildJsonObject { put("allowRemoteInput", allowed) }
@@ -197,10 +215,10 @@ class ScreenSharePlugin(
 
     fun sendGesture(points: List<Pair<Float, Float>>) {
         val active = synchronized(lock) { session } ?: return
+        if (!active.accepted || active.direction != Direction.PC_TO_PHONE || !live(active)) return
         if (!active.localAllowsInput || !active.peerAllowsInput || points.isEmpty()) return
         val limited = points.take(80)
-        connectionManager.send(
-            active.deviceId,
+        active.connection.send(
             Packet(
                 type = PacketType.SCREEN_SHARE_INPUT,
                 body = buildJsonObject {
@@ -215,9 +233,9 @@ class ScreenSharePlugin(
 
     fun sendText(text: String) {
         val active = synchronized(lock) { session } ?: return
+        if (!active.accepted || active.direction != Direction.PC_TO_PHONE || !live(active)) return
         if (!active.localAllowsInput || !active.peerAllowsInput || text.isBlank()) return
-        connectionManager.send(
-            active.deviceId,
+        active.connection.send(
             Packet(
                 type = PacketType.SCREEN_SHARE_INPUT,
                 body = buildJsonObject { put("action", "text"); put("text", text.take(2000)) }
@@ -227,9 +245,9 @@ class ScreenSharePlugin(
 
     fun sendKey(key: String) {
         val active = synchronized(lock) { session } ?: return
+        if (!active.accepted || active.direction != Direction.PC_TO_PHONE || !live(active)) return
         if (!active.localAllowsInput || !active.peerAllowsInput) return
-        connectionManager.send(
-            active.deviceId,
+        active.connection.send(
             Packet(
                 type = PacketType.SCREEN_SHARE_INPUT,
                 body = buildJsonObject { put("action", "key"); put("key", key.take(24)) }
@@ -238,10 +256,14 @@ class ScreenSharePlugin(
     }
 
     fun stopShare(notifyPeer: Boolean = true, message: String = "Ready") {
-        val old = synchronized(lock) {
-            val value = session
+        stopSession(synchronized(lock) { session }, notifyPeer, message)
+    }
+
+    private fun stopSession(old: Session?, notifyPeer: Boolean, message: String) {
+        synchronized(lock) {
+            if (session !== old) return
             session = null
-            value
+            _owner.value = null
         }
         old?.close()
         if (old?.projection != null) {
@@ -249,7 +271,7 @@ class ScreenSharePlugin(
         }
         _latestFrame.value = null
         _localInputAllowed.value = false
-        if (notifyPeer && old != null) connectionManager.send(old.deviceId, Packet(type = PacketType.SCREEN_SHARE_STOP))
+        if (notifyPeer && old != null) old.connection.send(Packet(type = PacketType.SCREEN_SHARE_STOP))
         if (message.isEmpty()) {
             _status.value = ScreenShareStatus.IDLE
             _statusMessage.value = "Ready"
@@ -259,48 +281,51 @@ class ScreenSharePlugin(
         }
     }
 
-    private suspend fun handleAccepted(connection: DeviceConnection, packet: Packet) {
-        val active = synchronized(lock) { session } ?: return
-        if (active.deviceId != connection.remoteDeviceId) return
+    private fun handleAccepted(active: Session, packet: Packet) {
+        if (active.accepted) return
         val direction = packet.body["direction"]?.jsonPrimitive?.content ?: return
         active.peerAllowsInput = packet.body["allowRemoteInput"]?.jsonPrimitive?.content?.toBooleanStrictOrNull() ?: false
         when (direction) {
             "pc_to_phone" -> {
                 if (active.direction != Direction.PC_TO_PHONE) {
-                    stopShare(false, "PC accepted an unexpected screen-share direction")
+                    stopSession(active, false, "PC accepted an unexpected screen-share direction")
                     return
                 }
+                active.accepted = true
                 active.requestTimeoutJob?.cancel()
+                active.receiveJob = scope.launch(Dispatchers.IO) { receiveFrames(active) }
                 setStatus(ScreenShareStatus.VIEWING_PC, "Connected to PC screen")
             }
             "phone_to_pc" -> {
                 if (active.direction != Direction.PHONE_TO_PC) {
-                    stopShare(false, "PC accepted an unexpected screen-share direction")
+                    stopSession(active, false, "PC accepted an unexpected screen-share direction")
                     return
                 }
+                active.accepted = true
                 active.requestTimeoutJob?.cancel()
                 val port = packet.body["port"]?.jsonPrimitive?.content?.toIntOrNull()
-                    ?: return stopShare(false, "PC did not provide a video port")
+                    ?: return stopSession(active, false, "PC did not provide a video port")
                 startPhoneFrameStream(active, port)
             }
-            else -> stopShare(false, "PC sent an invalid screen-share response")
+            else -> stopSession(active, false, "PC sent an invalid screen-share response")
         }
     }
 
     private fun startPhoneFrameStream(active: Session, port: Int) {
-        val projection = active.projection ?: return stopShare(false, "Screen-capture permission expired")
-        val host = active.connection.socket.inetAddress.hostAddress ?: return stopShare(false, "Could not find the PC address")
+        val projection = active.projection ?: return stopSession(active, false, "Screen-capture permission expired")
+        val host = active.connection.socket.inetAddress.hostAddress ?: return stopSession(active, false, "Could not find the PC address")
         active.sendJob = scope.launch(Dispatchers.IO) {
             try {
                 val socket = tlsSocketFactory.createClientSocket(host, port, active.connection.remoteFingerprint, timeoutMs = 15000)
                 active.clientSocket = socket
+                if (!live(active)) { socket.close(); return@launch }
                 setStatus(ScreenShareStatus.SHARING_PHONE, "Sharing phone screen with PC")
                 sendPhoneFrames(active, projection, socket)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Logger.e("ScreenShare", "Phone video stream failed: ${e.message}", e)
-                stopShare(true, "Phone screen stream failed")
+                stopSession(active, true, "Phone screen stream failed")
             }
         }
     }
@@ -332,6 +357,7 @@ class ScreenSharePlugin(
                 val now = System.currentTimeMillis()
                 if (now - lastFrameAt < 90) continue
                 val jpeg = encodeImage(image, width, height)
+                if (!live(active)) return
                 if (jpeg != null) {
                     writeFrame(output, jpeg, width, height)
                     lastFrameAt = now
@@ -347,25 +373,29 @@ class ScreenSharePlugin(
         try {
             val socket = withContext(Dispatchers.IO) { server.accept() as SSLSocket }
             active.serverSocket = socket
+            if (!live(active)) { socket.close(); return }
             val input = DataInputStream(socket.inputStream)
             setStatus(ScreenShareStatus.VIEWING_PC, "Connected to PC screen")
-            while (scope.coroutineContext[Job]?.isActive != false && active.deviceId == synchronized(lock) { session?.deviceId }) {
+            while (scope.coroutineContext[Job]?.isActive != false && live(active)) {
                 val frame = readFrame(input) ?: break
                 val bitmap = BitmapFactory.decodeByteArray(frame.bytes, 0, frame.bytes.size) ?: continue
-                _latestFrame.value = ScreenFrame(bitmap, frame.width, frame.height)
+                synchronized(lock) {
+                    if (!live(active)) return
+                    _latestFrame.value = ScreenFrame(bitmap, frame.width, frame.height)
+                }
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             if (synchronized(lock) { session === active }) {
                 Logger.e("ScreenShare", "PC video stream failed: ${e.message}", e)
-                stopShare(true, "PC screen stream disconnected")
+                stopSession(active, true, "PC screen stream disconnected")
             }
         }
     }
 
-    private fun handleRemoteInput(packet: Packet) {
-        val active = synchronized(lock) { session } ?: return
+    private fun handleRemoteInput(active: Session, packet: Packet) {
+        if (!active.accepted || active.direction != Direction.PHONE_TO_PC || !live(active)) return
         if (!active.localAllowsInput || !active.peerAllowsInput) return
         val action = packet.body["action"]?.jsonPrimitive?.content ?: return
         when (action) {
@@ -403,7 +433,7 @@ class ScreenSharePlugin(
         active.requestTimeoutJob = scope.launch {
             delay(30_000)
             if (synchronized(lock) { session === active }) {
-                stopShare(notifyPeer = true, "The PC did not respond to the screen-share request")
+                stopSession(active, true, "The PC did not respond to the screen-share request")
             }
         }
     }
@@ -479,6 +509,7 @@ class ScreenSharePlugin(
         val sourceWidth: Int = 0,
         val sourceHeight: Int = 0
     ) {
+        @Volatile var accepted = false
         @Volatile var localAllowsInput = false
         @Volatile var peerAllowsInput = false
         @Volatile var clientSocket: SSLSocket? = null
