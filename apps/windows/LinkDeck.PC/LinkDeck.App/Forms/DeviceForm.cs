@@ -71,6 +71,13 @@ namespace LinkDeck.App.Forms
             _current = !saved.ConnectionPaused && peer?.State == DeviceConnectionState.Paired &&
                 string.Equals(peer.RemoteFingerprint, saved.CertFingerprint, StringComparison.OrdinalIgnoreCase) ? peer : null;
             string state = saved.ConnectionPaused ? "Paused" : _current == null ? "Offline" : "Connected";
+            if (_current != null)
+            {
+                var ping = _current.RoundTripTimeMs > 0 ? $"{_current.RoundTripTimeMs} ms" : "measuring";
+                state += $" · Ping {ping} · Last packet {_current.LastContactMs / 1000} s ago";
+            }
+            else if (!saved.ConnectionPaused)
+                state += _connections.RetryPending(saved.DeviceId) ? " · Retrying automatically" : " · Waiting for discovery";
             status.Text = $"{state}\nLast connected · {DateTimeOffset.FromUnixTimeMilliseconds(saved.LastSeen).LocalDateTime:g}";
             connectionAction.Text = saved.ConnectionPaused ? "Resume" : _current == null ? "Reconnect" : "Disconnect";
             var access = DevicePrivacy.Effective(saved, _settings.Data.EnabledPlugins);

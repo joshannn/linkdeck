@@ -24,6 +24,17 @@ namespace LinkDeck.Core.Protocol
     /// </summary>
     public class FileTransferManager
     {
+        private readonly ResumeCache _resume = new(Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LinkDeck", "TransferCache"));
+        public void PrunePartials(System.Collections.Generic.IEnumerable<string> trusted)
+        {
+            try { _resume.Prune(trusted); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                FileLogger.Warning("FileTransferManager", "Partial downloads unavailable for cleanup.");
+            }
+        }
+
         private readonly TlsManager _tlsManager;
         private readonly string _receiveFolder;
         private readonly ConcurrentDictionary<string, CancellationTokenSource> _activeTransfers = new();
@@ -58,12 +69,19 @@ namespace LinkDeck.Core.Protocol
                 await sourceStream.DisposeAsync().ConfigureAwait(false);
                 throw new UnauthorizedAccessException("Payload sending is disabled or the device disconnected");
             }
-            string checksum = "";
-            if (sourceStream.CanSeek)
+            string checksum;
+            try
             {
+                if (!sourceStream.CanSeek || totalBytes < 0 || sourceStream.Length - sourceStream.Position != totalBytes)
+                    throw new InvalidDataException("Cannot verify source size");
                 long origPos = sourceStream.Position;
                 checksum = Convert.ToHexString(await SHA256.HashDataAsync(sourceStream, cancellationToken).ConfigureAwait(false)).ToLowerInvariant();
                 sourceStream.Position = origPos;
+            }
+            catch
+            {
+                await sourceStream.DisposeAsync().ConfigureAwait(false);
+                throw;
             }
 
             TcpListener? listener = null;
@@ -109,24 +127,21 @@ namespace LinkDeck.Core.Protocol
                         using var sslStream = _tlsManager.CreateSslStream(client.GetStream(), false, peer.RemoteFingerprint);
                         await _tlsManager.AuthenticateAsServerAsync(sslStream, acceptTimeoutCts.Token).ConfigureAwait(false);
 
-                        var buffer = new byte[32768];
-                        long bytesSent = 0;
-
-                        while (!cts.Token.IsCancellationRequested)
+                        long offset = 0;
+                        if (packetType == PacketTypes.FileSend && peer.SupportsResume)
                         {
-                            int read = await sourceStream.ReadAsync(buffer.AsMemory(0, buffer.Length), cts.Token).ConfigureAwait(false);
-                            if (read == 0) break;
-
-                            if (!peer.Allows(packetType, true)) throw new UnauthorizedAccessException("Transfer access ended");
-                            await sslStream.WriteAsync(buffer.AsMemory(0, read), cts.Token).ConfigureAwait(false);
-                            bytesSent += read;
-
-                            progress?.Report(new FileTransferProgress(transferId, fileName, bytesSent, totalBytes));
+                            var request = new byte[8];
+                            acceptTimeoutCts.CancelAfter(TimeSpan.FromSeconds(30));
+                            await sslStream.ReadExactlyAsync(request, acceptTimeoutCts.Token).ConfigureAwait(false);
+                            offset = System.Buffers.Binary.BinaryPrimitives.ReadInt64BigEndian(request);
                         }
-
+                        await VerifiedPayload.CopyAsync(sourceStream, sslStream, totalBytes, checksum,
+                            () => peer.Allows(packetType, true),
+                            bytes => progress?.Report(new FileTransferProgress(transferId, fileName, bytes, totalBytes)),
+                            cts.Token, offset).ConfigureAwait(false);
                         await sslStream.FlushAsync(cts.Token).ConfigureAwait(false);
                         FileLogger.Info("FileTransferManager", $"Transfer {transferId} sent successfully. Checksum: {checksum}");
-                        progress?.Report(new FileTransferProgress(transferId, fileName, bytesSent, totalBytes, IsComplete: true));
+                        progress?.Report(new FileTransferProgress(transferId, fileName, totalBytes, totalBytes, IsComplete: true));
                     }
                 }
                 catch (Exception ex)
@@ -142,7 +157,7 @@ namespace LinkDeck.Core.Protocol
                     _activeTransfers.TryRemove(transferId, out _);
                     cts.Dispose();
                 }
-            }, cts.Token);
+            });
 
             return (chosenPort, checksum);
         }
@@ -169,8 +184,7 @@ namespace LinkDeck.Core.Protocol
                 sanitized = sanitized.Replace(invalidChar, '_');
             }
 
-            var destPath = Path.Combine(_receiveFolder, sanitized);
-            var partPath = Path.Combine(_receiveFolder, $"{sanitized}.part_{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}");
+            var destPath = Path.Combine(packetType == PacketTypes.ClipboardContent ? Path.GetTempPath() : _receiveFolder, sanitized);
 
             var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             _activeTransfers[transferId] = cts;
@@ -178,50 +192,22 @@ namespace LinkDeck.Core.Protocol
             try
             {
                 if (!peer.Allows(packetType, false)) return null;
+                if (sanitized is "" or "." or ".." || port < Packet.FilePortMin || port > Packet.FilePortMax)
+                    throw new InvalidDataException("Invalid destination or payload port");
+                VerifiedPayload.Validate(expectedBytes, expectedChecksum);
                 using var tcpClient = new TcpClient();
                 await tcpClient.ConnectAsync(host, port, cts.Token).ConfigureAwait(false);
 
                 using var sslStream = _tlsManager.CreateSslStream(tcpClient.GetStream(), false, peer.RemoteFingerprint);
                 await _tlsManager.AuthenticateAsClientAsync(sslStream, host, cts.Token).ConfigureAwait(false);
 
-                using var sha256 = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-                using (var fileStream = new FileStream(partPath, FileMode.Create, FileAccess.Write, FileShare.None, 32768, true))
-                {
-                    var buffer = new byte[32768];
-                    long bytesRead = 0;
-
-                    while (!cts.Token.IsCancellationRequested)
-                    {
-                        int read = await sslStream.ReadAsync(buffer.AsMemory(0, buffer.Length), cts.Token).ConfigureAwait(false);
-                        if (read == 0) break;
-
-                        if (!peer.Allows(packetType, false)) throw new UnauthorizedAccessException("Transfer access ended");
-                        sha256.AppendData(buffer, 0, read);
-                        await fileStream.WriteAsync(buffer.AsMemory(0, read), cts.Token).ConfigureAwait(false);
-                        bytesRead += read;
-
-                        progress?.Report(new FileTransferProgress(transferId, sanitized, bytesRead, expectedBytes));
-                    }
-                }
-
-                var calculatedHash = Convert.ToHexString(sha256.GetHashAndReset()).ToLowerInvariant();
-
-                if (!string.IsNullOrEmpty(expectedChecksum) && !string.Equals(calculatedHash, expectedChecksum, StringComparison.OrdinalIgnoreCase))
-                {
-                    FileLogger.Error("FileTransferManager", $"Checksum mismatch for {sanitized}! Expected {expectedChecksum}, got {calculatedHash}");
-                    if (File.Exists(partPath)) File.Delete(partPath);
-                    progress?.Report(new FileTransferProgress(transferId, sanitized, 0, expectedBytes, Error: "Checksum verification failed"));
-                    return null;
-                }
-
-                cts.Token.ThrowIfCancellationRequested();
-                if (!peer.Allows(packetType, false)) throw new UnauthorizedAccessException("Transfer access ended");
-                if (File.Exists(destPath))
-                {
-                    File.Delete(destPath);
-                }
-
-                File.Move(partPath, destPath);
+                bool Allowed() => peer.Allows(packetType, false);
+                void Progress(long bytes) => progress?.Report(new FileTransferProgress(transferId, sanitized, bytes, expectedBytes));
+                destPath = packetType == PacketTypes.FileSend && peer.SupportsResume
+                    ? await _resume.ReceiveAsync(sslStream, sslStream, destPath, peer.RemoteDeviceId!, peer.RemoteFingerprint!,
+                        fileName, expectedBytes, expectedChecksum, Allowed, Progress, cts.Token).ConfigureAwait(false)
+                    : await VerifiedPayload.ReceiveAsync(sslStream, destPath, expectedBytes, expectedChecksum,
+                        Allowed, Progress, cts.Token).ConfigureAwait(false);
                 FileLogger.Info("FileTransferManager", $"File received and verified: {destPath}");
                 progress?.Report(new FileTransferProgress(transferId, sanitized, expectedBytes, expectedBytes, IsComplete: true));
                 return destPath;
@@ -229,10 +215,6 @@ namespace LinkDeck.Core.Protocol
             catch (Exception ex)
             {
                 FileLogger.Error("FileTransferManager", $"Receive transfer {transferId} failed", ex);
-                if (File.Exists(partPath))
-                {
-                    try { File.Delete(partPath); } catch { }
-                }
                 progress?.Report(new FileTransferProgress(transferId, sanitized, 0, expectedBytes, Error: ex.Message));
                 return null;
             }
@@ -247,8 +229,7 @@ namespace LinkDeck.Core.Protocol
         {
             if (_activeTransfers.TryRemove(transferId, out var cts))
             {
-                cts.Cancel();
-                cts.Dispose();
+                cts.Cancel(); // the owning task disposes it in finally
             }
         }
     }

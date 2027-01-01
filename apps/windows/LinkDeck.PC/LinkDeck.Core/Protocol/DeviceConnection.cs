@@ -34,24 +34,27 @@ namespace LinkDeck.Core.Protocol
         });
 
         private readonly CancellationTokenSource _cts = new();
-        private readonly Task _readerTask;
-        private readonly Task _writerTask;
+        internal ConnectionPriority Priority { get; private set; }
         private readonly System.Timers.Timer _heartbeatTimer;
 
-        private long _lastReceivedTimeMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        private long _lastReceivedTimeMs = Environment.TickCount64;
+        public long LastContactMs => Math.Max(0, Environment.TickCount64 - Interlocked.Read(ref _lastReceivedTimeMs));
         private readonly ConcurrentQueue<long> _rateWindow = new();
         private int _isDisposed = 0;
 
+        internal object SessionToken { get; } = new();
         public SessionActivity Activity { get; } = new();
         public System.Collections.Generic.IReadOnlySet<string>? Capabilities { get; internal set; }
         public string? RemoteDeviceId { get; private set; }
         public string? RemoteDeviceName { get; private set; }
         public string? RemoteFingerprint { get; }
         public bool IsIncoming { get; }
-        public DeviceConnectionState State { get; private set; } = DeviceConnectionState.Connected;
+        private int _state = (int)DeviceConnectionState.Connected;
+        public DeviceConnectionState State => (DeviceConnectionState)Volatile.Read(ref _state);
         public long RoundTripTimeMs { get; private set; }
         public TcpClient Client => _tcpClient;
         public Socket Socket => _tcpClient.Client;
+        internal System.Net.IPEndPoint RemoteEndpoint { get; }
         public SslStream Stream => _sslStream;
 
         public event Action<DeviceConnection, Packet>? PacketReceived;
@@ -63,21 +66,38 @@ namespace LinkDeck.Core.Protocol
         {
             _tcpClient = tcpClient ?? throw new ArgumentNullException(nameof(tcpClient));
             _sslStream = sslStream ?? throw new ArgumentNullException(nameof(sslStream));
+            RemoteEndpoint = (System.Net.IPEndPoint)tcpClient.Client.RemoteEndPoint!;
             IsIncoming = isIncoming;
             _authorize = authorize;
             _framer = new PacketFramer(_sslStream);
 
             RemoteFingerprint = TlsManager.GetRemoteCertificateFingerprint(sslStream);
 
-            _writerTask = Task.Run(WriterLoopAsync);
-            _readerTask = Task.Run(ReaderLoopAsync);
-
             _heartbeatTimer = new System.Timers.Timer(Packet.HeartbeatIntervalMs)
             {
                 AutoReset = true
             };
             _heartbeatTimer.Elapsed += (s, e) => OnHeartbeatTick();
+        }
+
+        internal void Start(Packet identity)
+        {
+            // Subscribe and queue our identity before a fast peer can reply or disconnect.
+            var client = IsIncoming ? RemoteEndpoint : Socket.LocalEndPoint;
+            Priority = new(IsIncoming, identity.Id, ((System.Net.IPEndPoint)client!).Port);
+            Send(identity);
             _heartbeatTimer.Start();
+            _ = Task.Run(WriterLoopAsync);
+            _ = Task.Run(ReaderLoopAsync);
+        }
+
+        internal bool SupportsResume { get; private set; }
+
+        internal void ObserveIdentity(Packet packet)
+        {
+            SupportsResume = packet.Body.TryGetProperty("fileResume", out var value) &&
+                value.ValueKind == System.Text.Json.JsonValueKind.Number && value.TryGetInt32(out var version) && version == 1;
+            if (IsIncoming) Priority = Priority with { ClientTime = packet.Id };
         }
 
         public void SetIdentity(string deviceId, string deviceName)
@@ -86,11 +106,12 @@ namespace LinkDeck.Core.Protocol
             RemoteDeviceName = deviceName;
         }
 
-        public void SetPaired(string deviceId, string deviceName)
+        internal bool TrySetPaired(string deviceId, string deviceName)
         {
             RemoteDeviceId = deviceId;
             RemoteDeviceName = deviceName;
-            State = DeviceConnectionState.Paired;
+            return Interlocked.CompareExchange(ref _state, (int)DeviceConnectionState.Paired,
+                (int)DeviceConnectionState.Connected) == (int)DeviceConnectionState.Connected;
         }
 
         /// <summary>
@@ -126,7 +147,7 @@ namespace LinkDeck.Core.Protocol
                         break;
                     }
 
-                    Interlocked.Exchange(ref _lastReceivedTimeMs, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+                    Interlocked.Exchange(ref _lastReceivedTimeMs, Environment.TickCount64);
 
                     if (IsRateLimited())
                     {
@@ -202,7 +223,7 @@ namespace LinkDeck.Core.Protocol
             if (_isDisposed == 1) return;
 
             long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            long elapsed = now - Interlocked.Read(ref _lastReceivedTimeMs);
+            long elapsed = LastContactMs;
 
             if (elapsed > Packet.HeartbeatTimeoutMs)
             {
@@ -237,7 +258,7 @@ namespace LinkDeck.Core.Protocol
         {
             if (Interlocked.CompareExchange(ref _isDisposed, 1, 0) == 0)
             {
-                State = DeviceConnectionState.Disconnected;
+                Interlocked.Exchange(ref _state, (int)DeviceConnectionState.Disconnected);
                 Activity.Clear();
                 FileLogger.Info("DeviceConnection", $"Closing connection ({reason}) with {RemoteDeviceId ?? "unknown"}");
 

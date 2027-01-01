@@ -1,10 +1,13 @@
 #define AppName "LinkDeck"
-#define AppVersion "1.2.0"
+#define AppVersion "1.3.0"
 #define AppPublisher "LinkDeck"
 #define AppURL "https://github.com/joshannn/linkdeck"
 #define AppExeName "LinkDeck.App.exe"
 #define RepoRoot AddBackslash(SourcePath) + "..\..\"
-#define PublishDir RepoRoot + "packaging\windows\publish"
+#ifndef BuildId
+  #error Use build-installer.ps1 to select a fresh publish directory
+#endif
+#define PublishDir RepoRoot + "packaging\windows\build-output-" + BuildId
 
 [Setup]
 AppId={{B5E65DF5-7C4C-4A45-927E-7BE4C2D638AB}
@@ -32,8 +35,8 @@ SolidCompression=yes
 CloseApplications=yes
 RestartApplications=no
 SetupLogging=yes
-VersionInfoVersion=1.2.0.0
-VersionInfoProductVersion=1.2.0.0
+VersionInfoVersion=1.3.0.0
+VersionInfoProductVersion=1.3.0.0
 VersionInfoDescription=LinkDeck Windows Installer
 VersionInfoProductName=LinkDeck
 

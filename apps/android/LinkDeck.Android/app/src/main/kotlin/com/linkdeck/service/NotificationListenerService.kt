@@ -20,6 +20,7 @@ import com.linkdeck.util.Logger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
@@ -30,7 +31,7 @@ import kotlinx.coroutines.launch
 class LinkDeckNotificationListenerService : NotificationListenerService() {
 
     companion object {
-        var instance: LinkDeckNotificationListenerService? = null
+        @Volatile var instance: LinkDeckNotificationListenerService? = null
             private set
     }
 
@@ -54,40 +55,31 @@ class LinkDeckNotificationListenerService : NotificationListenerService() {
         observeActiveMediaControllers()
     }
 
-    override fun onCreate() {
-        super.onCreate()
+    override fun onListenerConnected() {
+        super.onListenerConnected()
+        if (instance === this) return
         instance = this
-        Logger.i("NotifListener", "Notification listener service created")
         setupMediaSessionMonitoring()
+    }
+
+    private fun detach() {
+        if (instance === this) instance = null
+        runCatching { observedController?.unregisterCallback(controllerCallback) }
+        runCatching { mediaSessionManager?.removeOnActiveSessionsChangedListener(sessionsChangedListener) }
+        observedController = null
+        activeControllers = emptyList()
+        mediaSessionManager = null
+    }
+
+    override fun onListenerDisconnected() {
+        detach()
+        super.onListenerDisconnected()
     }
 
     override fun onDestroy() {
-        instance = null
-        try {
-            observedController?.unregisterCallback(controllerCallback)
-            mediaSessionManager?.removeOnActiveSessionsChangedListener(sessionsChangedListener)
-        } catch (_: Exception) {
-        }
+        detach()
+        serviceScope.cancel()
         super.onDestroy()
-    }
-
-    override fun onListenerConnected() {
-        super.onListenerConnected()
-        Logger.i("NotifListener", "Notification listener connected and authorized")
-        setupMediaSessionMonitoring()
-        wirePluginActions()
-    }
-
-    private fun wirePluginActions() {
-        val service = LinkDeckService.instance ?: return
-        val notifPlugin = service.pluginManager.getPlugin("notification") as? NotificationMirrorPlugin ?: return
-
-        notifPlugin.onReplyReceived = { notifId, text ->
-            replyToNotification(notifId, text)
-        }
-        notifPlugin.onDismissReceived = { notifId ->
-            dismissNotification(notifId)
-        }
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
@@ -135,6 +127,7 @@ class LinkDeckNotificationListenerService : NotificationListenerService() {
                 return@launch
             }
 
+            if (instance !== this@LinkDeckNotificationListenerService || LinkDeckService.instance !== service) return@launch
             val notifPlugin = service.pluginManager.getPlugin("notification") as? NotificationMirrorPlugin
             if (notifPlugin == null) {
                 Logger.w("NotifListener", "Cannot mirror notification because the notification plugin is unavailable")
@@ -154,7 +147,7 @@ class LinkDeckNotificationListenerService : NotificationListenerService() {
         // Handled if needed
     }
 
-    private fun replyToNotification(notifKey: String, replyText: String) {
+    internal fun replyToNotification(notifKey: String, replyText: String) {
         try {
             val activeNotifs = activeNotifications ?: return
             val sbn = activeNotifs.firstOrNull { it.key == notifKey } ?: return
@@ -168,16 +161,16 @@ class LinkDeckNotificationListenerService : NotificationListenerService() {
             RemoteInput.addResultsToIntent(arrayOf(remoteInput), intent, bundle)
 
             action.actionIntent.send(this, 0, intent)
-            Logger.i("NotifListener", "Dispatched inline reply for notification $notifKey")
+            Logger.i("NotifListener", "Dispatched inline reply")
         } catch (e: Exception) {
             Logger.e("NotifListener", "Failed to send inline reply: ${e.message}", e)
         }
     }
 
-    private fun dismissNotification(notifKey: String) {
+    internal fun dismissNotification(notifKey: String) {
         try {
             cancelNotification(notifKey)
-            Logger.i("NotifListener", "Cancelled notification $notifKey")
+            Logger.i("NotifListener", "Cancelled mirrored notification")
         } catch (e: Exception) {
             Logger.w("NotifListener", "Failed to cancel notification: ${e.message}")
         }

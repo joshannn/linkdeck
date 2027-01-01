@@ -1,53 +1,87 @@
 using System;
+using System.Media;
 using System.Text.Json;
 using System.Threading.Tasks;
-using LinkDeck.Core.Logging;
 using LinkDeck.Core.Protocol;
 
-namespace LinkDeck.Core.Plugins
+namespace LinkDeck.Core.Plugins;
+
+internal sealed class RingSession(object owner, long started)
 {
-    /// <summary>
-    /// Handles the "Find My Phone" feature: triggers phone ringing at maximum volume until dismissed.
-    /// </summary>
-    public class FindPhonePlugin : IPlugin
+    internal bool OwnedBy(object peer) => ReferenceEquals(owner, peer);
+    internal bool Active(object peer, long now, bool allowed) =>
+        OwnedBy(peer) && allowed && now - started is >= 0 and < 30000;
+}
+
+public sealed class FindPhonePlugin : IPlugin
+{
+    public string Name => "findphone";
+    public string PacketTypePrefix => "linkdeck.findphone.";
+    private readonly object _gate = new();
+    private RingSession? _session;
+    private System.Threading.Timer? _timer;
+    private bool _stopped;
+    public event Action? PcRinging;
+
+    public Task InitializeAsync() => Task.CompletedTask;
+
+    public Task HandlePacketAsync(DeviceConnection peer, Packet packet)
     {
-        public string Name => "findphone";
-        public string PacketTypePrefix => "linkdeck.findphone.";
+        // A legacy Android dismissal has no target. It cannot silence a PC alarm.
+        if (packet.Body.ValueKind != JsonValueKind.Object ||
+            !packet.Body.TryGetProperty("target", out var target) || target.ValueKind != JsonValueKind.String ||
+            target.GetString() != "pc") return Task.CompletedTask;
 
-        private readonly ConnectionManager _connectionManager;
-
-        public event Action<string>? RingingDismissed;
-
-        public FindPhonePlugin(ConnectionManager connectionManager)
+        lock (_gate)
         {
-            _connectionManager = connectionManager ?? throw new ArgumentNullException(nameof(connectionManager));
-        }
-
-        public Task InitializeAsync() => Task.CompletedTask;
-
-        public Task HandlePacketAsync(DeviceConnection connection, Packet packet)
-        {
-            if (packet.Type == PacketTypes.FindPhoneStop)
+            if (_stopped || !peer.Allows(packet.Type, false)) return Task.CompletedTask;
+            if (packet.Type == PacketTypes.FindPhoneStop && _session?.OwnedBy(peer) == true)
+                StopLocal();
+            else if (packet.Type == PacketTypes.FindPhoneRing && _session == null)
             {
-                if (connection.RemoteDeviceId != null)
-                {
-                    RingingDismissed?.Invoke(connection.RemoteDeviceId);
-                    FileLogger.Info("FindPhonePlugin", $"Phone ring dismissed by user on {connection.RemoteDeviceId}");
-                }
+                var alarm = new RingSession(peer, Environment.TickCount64);
+                _session = alarm;
+                _timer = new System.Threading.Timer(_ => Tick(alarm, peer), null, 0, 1000);
+                PcRinging?.Invoke();
             }
-            return Task.CompletedTask;
         }
+        return Task.CompletedTask;
+    }
 
-        public void RingPhone(string deviceId)
+    private void Tick(RingSession alarm, DeviceConnection peer)
+    {
+        lock (_gate)
         {
-            _connectionManager.Send(deviceId, new Packet
+            if (_session != alarm) return;
+            if (!alarm.Active(peer, Environment.TickCount64, peer.Allows(PacketTypes.FindPhoneRing, false)))
             {
-                Type = PacketTypes.FindPhoneRing,
-                Body = JsonSerializer.SerializeToElement(new { })
-            });
-            FileLogger.Info("FindPhonePlugin", $"Sent ring command to phone {deviceId}");
+                StopLocal();
+                return;
+            }
+            try { SystemSounds.Exclamation.Play(); }
+            catch (Exception) { StopLocal(); }
         }
+    }
 
-        public Task ShutdownAsync() => Task.CompletedTask;
+    public static bool RingPhone(DeviceConnection peer, bool start) => peer.Send(new Packet
+    {
+        Type = start ? PacketTypes.FindPhoneRing : PacketTypes.FindPhoneStop,
+        Body = JsonSerializer.SerializeToElement(new { target = "phone" })
+    });
+
+    public void StopLocal()
+    {
+        lock (_gate)
+        {
+            _session = null;
+            _timer?.Dispose();
+            _timer = null;
+        }
+    }
+
+    public Task ShutdownAsync()
+    {
+        lock (_gate) { _stopped = true; StopLocal(); }
+        return Task.CompletedTask;
     }
 }

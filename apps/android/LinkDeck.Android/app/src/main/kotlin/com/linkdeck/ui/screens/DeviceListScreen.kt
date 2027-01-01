@@ -19,6 +19,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Computer
@@ -78,12 +79,15 @@ import com.linkdeck.plugins.PingPlugin
 import com.linkdeck.plugins.WolPlugin
 import com.linkdeck.protocol.DiscoveredDevice
 import com.linkdeck.protocol.Packet
+import com.linkdeck.protocol.PacketType
 import com.linkdeck.protocol.PairedDevice
 import com.linkdeck.service.LinkDeckService
 import com.linkdeck.ui.components.DeviceCard
 import com.linkdeck.util.NetworkUtil
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -157,7 +161,23 @@ fun DeviceListScreen(
 
     val selectedDeviceId = activeTargetId ?: activeConnections.keys.firstOrNull()
     val selectedPaired = pairedDevices.firstOrNull { it.deviceId == selectedDeviceId }
-    val isSelectedOnline = selectedDeviceId != null && activeConnections.containsKey(selectedDeviceId)
+    val targetPc = selectedDeviceId?.let { activeConnections[it] }
+    var showFindPc by remember(targetPc) { mutableStateOf(false) }
+    if (showFindPc && targetPc != null) {
+        fun ring(start: Boolean) {
+            val type = if (start) PacketType.FIND_PHONE_RING else PacketType.FIND_PHONE_STOP
+            val queued = targetPc.send(Packet(type = type, body = buildJsonObject { put("target", "pc") }))
+            if (!queued || !start) showFindPc = false
+            Toast.makeText(context, if (queued) "Request queued" else "PC offline or access denied", Toast.LENGTH_SHORT).show()
+        }
+        AlertDialog(
+            onDismissRequest = { showFindPc = false },
+            title = { Text("Find ${selectedPaired?.deviceName ?: "PC"}") },
+            text = { Text("Play a sound for up to 30 seconds at the PC’s current volume.") },
+            confirmButton = { TextButton(onClick = { ring(true) }) { Text("Ring PC") } },
+            dismissButton = { TextButton(onClick = { ring(false) }) { Text("Stop ringing") } }
+        )
+    }
 
     val unpairedDiscovered = discoveredDevices.values.filter { disc ->
         pairedDevices.none { it.deviceId == disc.deviceId }
@@ -313,7 +333,7 @@ fun DeviceListScreen(
                 }
             }
 
-            if (isSelectedOnline && selectedDeviceId != null) {
+            if (selectedDeviceId != null && targetPc != null) {
                 item {
                     HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
                     Text(
@@ -335,6 +355,7 @@ fun DeviceListScreen(
                         FeatureAction("Browse PC", Icons.Default.FolderOpen) { onNavigateToFileBrowser(selectedDeviceId) },
                         FeatureAction("Commands", Icons.Default.Terminal) { onNavigateToCommands(selectedDeviceId) },
                         FeatureAction("PC Status", Icons.Default.MonitorHeart) { onNavigateToStatus(selectedDeviceId) },
+                        FeatureAction("Find PC", Icons.Default.NotificationsActive) { showFindPc = true },
                         FeatureAction("Screenshot", Icons.Default.CameraAlt) { onNavigateToScreenshot(selectedDeviceId) },
                         FeatureAction("Screen Share", Icons.Default.PresentToAll) { onNavigateToScreenShare(selectedDeviceId) },
                         FeatureAction(

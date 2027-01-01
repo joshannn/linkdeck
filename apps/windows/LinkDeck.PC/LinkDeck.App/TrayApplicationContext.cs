@@ -21,6 +21,7 @@ namespace LinkDeck.App
     {
         private readonly SynchronizationContext _uiSyncContext;
         private readonly NotifyIcon _notifyIcon;
+        private readonly ConnectionAlerts _connectionAlerts = new();
         private readonly ContextMenuStrip _contextMenu;
 
         private readonly AppSettings _appSettings;
@@ -41,6 +42,7 @@ namespace LinkDeck.App
         private readonly MediaPlugin _mediaPlugin;
         private readonly VolumePlugin _volumePlugin;
         private readonly ClipboardPlugin _clipboardPlugin;
+        private readonly ClipboardMonitor _clipboardMonitor;
         private readonly PowerPlugin _powerPlugin;
         private readonly InputPlugin _inputPlugin;
         private readonly NotificationPlugin _notificationPlugin;
@@ -82,6 +84,12 @@ namespace LinkDeck.App
             _pairingManager = new PairingManager(_deviceStore);
             _fileTransferManager = new FileTransferManager(_tlsManager, _appSettings.Data.ReceiveFolder);
 
+            void PruneTransfers() => _fileTransferManager.PrunePartials(_deviceStore.GetAll()
+                .Where(device => device.EnabledPlugins.Contains("file", StringComparer.OrdinalIgnoreCase))
+                .Select(device => device.DeviceId));
+            _deviceStore.DevicesChanged += PruneTransfers;
+            PruneTransfers();
+
             // 4. Central connection and discovery coordinators
             _connectionManager = new ConnectionManager(_tlsManager, _pairingManager, _appSettings);
             _discoveryManager = new DiscoveryManager(
@@ -100,6 +108,7 @@ namespace LinkDeck.App
             _mediaPlugin = new MediaPlugin(_mediaSessionManager, _connectionManager, _fileTransferManager);
             _volumePlugin = new VolumePlugin(_audioManager, _connectionManager);
             _clipboardPlugin = new ClipboardPlugin(_appSettings, _connectionManager, _fileTransferManager);
+            _clipboardMonitor = new ClipboardMonitor(_clipboardPlugin.ClipboardChanged);
             _powerPlugin = new PowerPlugin(_appSettings);
             _inputPlugin = new InputPlugin();
             _notificationPlugin = new NotificationPlugin(_connectionManager);
@@ -107,7 +116,7 @@ namespace LinkDeck.App
             _statusPlugin = new StatusPlugin(_connectionManager, _audioManager);
             _commandPlugin = new CommandPlugin(_appSettings);
             _phonePlugin = new PhonePlugin();
-            _findPhonePlugin = new FindPhonePlugin(_connectionManager);
+            _findPhonePlugin = new FindPhonePlugin();
             _screenshotPlugin = new ScreenshotPlugin(_fileTransferManager);
             _screenSharePlugin = new ScreenSharePlugin(_tlsManager);
             _wolPlugin = new WolPlugin();
@@ -211,14 +220,20 @@ namespace LinkDeck.App
             });
             menu.Items.Add(windowsNotificationsItem);
 
-            var findPhoneItem = new ToolStripMenuItem("Find My Phone", null, (s, e) => FindMyPhone());
-            menu.Items.Add(findPhoneItem);
+            menu.Items.Add("Find My Phone", null, (_, _) => FindMyPhone(true));
+            menu.Items.Add("Stop Phone Ring", null, (_, _) => FindMyPhone(false));
+            menu.Items.Add("Stop PC Ring", null, (_, _) => _findPhonePlugin.StopLocal());
 
             var sendClipItem = new ToolStripMenuItem("Send Clipboard to Phone", null, (s, e) => SendClipboardToPhone());
             menu.Items.Add(sendClipItem);
 
             var getClipItem = new ToolStripMenuItem("Get Phone Clipboard", null, (s, e) => GetPhoneClipboard());
             menu.Items.Add(getClipItem);
+            menu.Items.Add("Clipboard History...", null, (_, _) =>
+            {
+                using var history = new ClipboardHistoryForm(_deviceStore, _clipboardPlugin);
+                history.ShowDialog();
+            });
 
             var sendFileItem = new ToolStripMenuItem("Send File to Phone...", null, (s, e) => SendFileToPhone());
             menu.Items.Add(sendFileItem);
@@ -257,19 +272,10 @@ namespace LinkDeck.App
                 PostToUi(() => HandleScreenShareRequest(connection, direction, port, sourceWidth, sourceHeight));
             };
 
-            _connectionManager.DeviceConnected += conn =>
-            {
-                PostToUi(() =>
-                {
-                    UpdateTrayStatus();
-                    _notifyIcon.ShowBalloonTip(3000, "LinkDeck Connected", $"Connected to {conn.RemoteDeviceName ?? "Phone"}", ToolTipIcon.Info);
-                });
-            };
-
-            _connectionManager.DeviceDisconnected += (conn, reason) =>
-            {
-                PostToUi(UpdateTrayStatus);
-            };
+            _findPhonePlugin.PcRinging += () => PostToUi(() =>
+                _notifyIcon.ShowBalloonTip(3000, "Find PC", "Use Stop PC Ring in the LinkDeck tray menu to silence.", ToolTipIcon.Info));
+            _connectionManager.DeviceConnected += _ => PostToUi(RefreshConnections);
+            _connectionManager.DeviceDisconnected += (_, _) => PostToUi(RefreshConnections);
 
             _discoveryManager.DeviceDiscovered += dev =>
             {
@@ -426,12 +432,22 @@ namespace LinkDeck.App
             }
         }
 
+        private void RefreshConnections()
+        {
+            UpdateTrayStatus();
+            var active = _connectionManager.GetActiveConnections();
+            foreach (var id in _connectionAlerts.Refresh(active.Keys))
+            {
+                if (active.TryGetValue(id, out var conn) && conn.State == DeviceConnectionState.Paired)
+                    _notifyIcon.ShowBalloonTip(3000, "LinkDeck Connected", $"Connected to {conn.RemoteDeviceName ?? "Phone"}", ToolTipIcon.Info);
+            }
+        }
+
         private void UpdateTrayStatus()
         {
             var active = _connectionManager.GetActiveConnections();
-            if (active.Count > 0)
+            if (active.Values.FirstOrDefault() is { } firstDev)
             {
-                var firstDev = active.Values.First();
                 string name = firstDev.RemoteDeviceName ?? "Phone";
                 _notifyIcon.Icon = _iconConnected;
                 _notifyIcon.Text = $"LinkDeck - Connected: {name}";
@@ -524,41 +540,43 @@ namespace LinkDeck.App
             form.ShowDialog();
         }
 
-        private void FindMyPhone()
+        private void FindMyPhone(bool start) => WithPhoneTarget(peer =>
         {
-            string? devId = _connectionManager.GetActiveConnections().Keys.FirstOrDefault();
-            if (devId != null)
+            if (!FindPhonePlugin.RingPhone(peer, start))
+                _notifyIcon.ShowBalloonTip(2000, "Find My Phone", "Device unavailable or permission denied.", ToolTipIcon.Info);
+        });
+
+        private void WithPhoneTarget(Action<DeviceConnection> action)
+        {
+            var peers = _connectionManager.GetActiveConnections().Values.ToArray();
+            if (peers.Length == 0)
             {
-                _findPhonePlugin.RingPhone(devId);
+                _notifyIcon.ShowBalloonTip(2000, "LinkDeck", "Connect a phone first.", ToolTipIcon.Info);
+                return;
             }
-            else
-            {
-                MessageBox.Show("No paired phone is currently connected.", "Find My Phone", MessageBoxButtons.OK, MessageBoxIcon.Information);
-            }
+            if (peers.Length == 1) { action(peers[0]); return; }
+            var picker = new ContextMenuStrip();
+            foreach (var peer in peers)
+                picker.Items.Add($"{peer.RemoteDeviceName} · {peer.RemoteDeviceId}", null, (_, _) => action(peer));
+            picker.Closed += (_, _) => PostToUi(picker.Dispose);
+            picker.Show(Cursor.Position);
         }
 
-        private void SendClipboardToPhone()
+        private void SendClipboardToPhone() => WithPhoneTarget(async peer =>
         {
-            string? devId = _connectionManager.GetActiveConnections().Keys.FirstOrDefault();
-            if (devId != null)
-            {
-                string text = Clipboard.GetText();
-                if (!string.IsNullOrEmpty(text))
-                {
-                    _clipboardPlugin.SendSpecificTextToDevice(devId, text);
-                    _notifyIcon.ShowBalloonTip(2000, "Clipboard Sent", "Clipboard content sent to phone", ToolTipIcon.Info);
-                }
-            }
-        }
+            bool queued = false;
+            try { queued = await _clipboardPlugin.SendCurrentAsync(peer); }
+            catch (Exception ex) { FileLogger.Warning("Clipboard", $"Send unavailable ({ex.GetType().Name})"); }
+            if (!_notifyIcon.Visible) return;
+            _notifyIcon.ShowBalloonTip(2000, "Clipboard", queued ? $"Clipboard queued for {peer.RemoteDeviceName}" :
+                "No shareable text or image (PNG up to 1 MB), or phone unavailable.", ToolTipIcon.Info);
+        });
 
-        private void GetPhoneClipboard()
+        private void GetPhoneClipboard() => WithPhoneTarget(peer =>
         {
-            string? devId = _connectionManager.GetActiveConnections().Keys.FirstOrDefault();
-            if (devId != null)
-            {
-                _clipboardPlugin.RequestRemoteClipboard(devId);
-            }
-        }
+            if (!_clipboardPlugin.RequestRemoteClipboard(peer))
+                _notifyIcon.ShowBalloonTip(2000, "Clipboard", "Clipboard request unavailable.", ToolTipIcon.Info);
+        });
 
         private async void SendFileToPhone()
         {
@@ -598,6 +616,7 @@ namespace LinkDeck.App
             _connectionManager.Stop();
             _connectionManager.Dispose();
 
+            _clipboardMonitor.Dispose();
             _hotkeyManager.Dispose();
             _mediaSessionManager.Dispose();
             _browserMediaBridge.Dispose();

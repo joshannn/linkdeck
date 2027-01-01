@@ -76,6 +76,7 @@ data class Packet(
                 put("deviceName", deviceName)
                 put("deviceType", deviceType)
                 put("protocolVersion", PROTOCOL_VERSION)
+                put("fileResume", 1)
                 put("tcpPort", tcpPort)
                 put("plugins", JsonArray(plugins.map { JsonPrimitive(it) }))
             }
@@ -154,6 +155,7 @@ object PacketType {
     // Clipboard
     const val CLIPBOARD_CONTENT = "linkdeck.clipboard.content"
     const val CLIPBOARD_REQUEST = "linkdeck.clipboard.request"
+    const val CLIPBOARD_RECEIVED = "linkdeck.clipboard.received"
     const val CLIPBOARD_HISTORY = "linkdeck.clipboard.history"
 
     // Power

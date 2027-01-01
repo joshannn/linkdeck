@@ -1,10 +1,11 @@
 package com.linkdeck.ui.screens
 
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.setValue
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -144,7 +145,22 @@ fun ClipboardScreen(
         val result = clipPlugin?.sendTo(deviceId, peer, text) ?: ClipboardResult.FAILED
         Toast.makeText(context, result.message, Toast.LENGTH_SHORT).show()
     }
-    val history by clipPlugin?.historyFlow?.collectAsState() ?: remember { mutableStateOf(emptyList()) }
+    var imageTarget by remember(deviceId, peer) { mutableStateOf<DeviceConnection?>(null) }
+    val pickImage = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        val target = imageTarget
+        imageTarget = null
+        if (uri != null && target != null && clipPlugin != null) scope.launch {
+            val message = clipPlugin.sendImage(target, uri)
+            Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+        }
+    }
+    val store = clipPlugin?.history
+    val revision = store?.revision?.collectAsState()?.value
+    val history = remember(store, deviceId, device?.certFingerprint, revision) {
+        if (device == null || store == null) emptyList() else store.read(deviceId, device.certFingerprint)
+    }
+    fun stillAvailable(item: com.linkdeck.plugins.AndroidClipboardItem) =
+        device != null && store?.read(deviceId, device.certFingerprint)?.any { it === item } == true
     val autoSync by service.preferences.autoClipboardFlow.collectAsState(initial = false)
 
     val timeFormat = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
@@ -168,7 +184,14 @@ fun ClipboardScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Text(device?.deviceName ?: deviceId, style = MaterialTheme.typography.titleMedium)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(device?.deviceName ?: deviceId, style = MaterialTheme.typography.titleMedium,
+                    modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                TextButton(enabled = reason == null, onClick = {
+                    imageTarget = peer
+                    pickImage.launch("image/png")
+                }) { Text("Copy PNG to PC") }
+            }
             if (reason != null) Text(reason)
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -219,7 +242,16 @@ fun ClipboardScreen(
             }
 
             HorizontalDivider()
-            Text("Clipboard History (Last 30)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(device?.deviceName ?: "Clipboard history", style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text("Last 30 items · 1 hour", style = MaterialTheme.typography.bodySmall)
+                }
+                OutlinedButton(enabled = history.isNotEmpty(), onClick = {
+                    if (device != null) store?.clear(deviceId, device.certFingerprint)
+                }) { Text("Clear") }
+            }
 
             if (history.isEmpty()) {
                 Text(
@@ -236,7 +268,7 @@ fun ClipboardScreen(
                         Card(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable(enabled = reason == null) { send(item.text) }
+                                .clickable(enabled = reason == null) { if (stillAvailable(item)) send(item.text) }
                         ) {
                             Row(
                                 modifier = Modifier.padding(12.dp),
@@ -251,15 +283,14 @@ fun ClipboardScreen(
                                     )
                                     Spacer(Modifier.height(4.dp))
                                     Text(
-                                        text = "${if (item.isFromPc) "From PC" else "From Phone"} • ${timeFormat.format(Date(item.timestamp))}",
+                                        text = "${if (item.isFromPc) "From PC" else if (item.delivered) "Copied on PC" else "Queued · unconfirmed"} • ${timeFormat.format(Date(item.timestamp))}",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
                                 IconButton(onClick = {
-                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                    cm.setPrimaryClip(ClipData.newPlainText("LinkDeck", item.text))
-                                    Toast.makeText(context, "Copied locally", Toast.LENGTH_SHORT).show()
+                                    val copied = stillAvailable(item) && clipPlugin?.copyLocally(item) == true
+                                    Toast.makeText(context, if (copied) "Copied locally" else "Copy unavailable", Toast.LENGTH_SHORT).show()
                                 }) {
                                     Icon(Icons.Default.ContentCopy, contentDescription = "Copy")
                                 }

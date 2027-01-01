@@ -77,7 +77,7 @@ namespace LinkDeck.Core.Plugins
                 return;
             }
 
-            var remoteIp = ((System.Net.IPEndPoint)connection.Socket.RemoteEndPoint!).Address.ToString();
+            var remoteIp = connection.RemoteEndpoint.Address.ToString();
             string transferId = Guid.NewGuid().ToString("N");
 
             FileLogger.Info("FilePlugin", $"Receiving file {fileName} ({size} bytes) from {connection.RemoteDeviceId}");
@@ -119,7 +119,7 @@ namespace LinkDeck.Core.Plugins
                     try
                     {
                         var dirInfo = new DirectoryInfo(folder);
-                        if (!dirInfo.Exists) continue;
+                        if (!dirInfo.Exists || dirInfo.Attributes.HasFlag(FileAttributes.ReparsePoint)) continue;
                         entries.Add(new FileBrowseEntry(
                             Name: dirInfo.Name,
                             IsDirectory: true,
@@ -276,29 +276,33 @@ namespace LinkDeck.Core.Plugins
                 : null;
         }
 
-        private bool TryResolveSharedPath(string virtualPath, out string rootPath, out string fullPath)
+        private bool TryResolveSharedPath(string virtualPath, out string rootPath, out string fullPath) =>
+            TryResolveSharedPath(_appSettings.Data.SharedFolders ?? new List<string>(), virtualPath, out rootPath, out fullPath);
+
+        internal static bool TryResolveSharedPath(IReadOnlyList<string> folders, string virtualPath,
+            out string rootPath, out string fullPath)
         {
             rootPath = "";
             fullPath = "";
             var parts = virtualPath.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
-            var folders = _appSettings.Data.SharedFolders ?? new List<string>();
             if (parts.Length == 0 || !int.TryParse(parts[0], out int rootIdx) || rootIdx < 0 || rootIdx >= folders.Count)
                 return false;
 
             try
             {
                 rootPath = Path.GetFullPath(folders[rootIdx]);
-                string relativePath = parts.Length > 1
-                    ? Path.Combine(parts.Skip(1).ToArray())
-                    : "";
-                fullPath = Path.GetFullPath(Path.Combine(rootPath, relativePath));
-
-                // Compare path segments, not string prefixes: C:\Share2 must not pass for C:\Share.
-                string relativeToRoot = Path.GetRelativePath(rootPath, fullPath);
-                return !Path.IsPathRooted(relativeToRoot)
-                    && relativeToRoot != ".."
-                    && !relativeToRoot.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal)
-                    && !relativeToRoot.StartsWith(".." + Path.AltDirectorySeparatorChar, StringComparison.Ordinal);
+                fullPath = rootPath;
+                if (!Directory.Exists(rootPath) || File.GetAttributes(rootPath).HasFlag(FileAttributes.ReparsePoint))
+                    return false;
+                foreach (var segment in parts.Skip(1))
+                {
+                    if (segment is "." or ".." || segment.EndsWith('.') || segment.EndsWith(' ') ||
+                        segment.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) return false;
+                    fullPath = Path.Combine(fullPath, segment);
+                    if (!Path.Exists(fullPath) || File.GetAttributes(fullPath).HasFlag(FileAttributes.ReparsePoint))
+                        return false;
+                }
+                return true;
             }
             catch (Exception ex)
             {

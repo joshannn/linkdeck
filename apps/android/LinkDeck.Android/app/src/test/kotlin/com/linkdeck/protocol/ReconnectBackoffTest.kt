@@ -5,12 +5,7 @@ import org.junit.Test
 
 class ReconnectBackoffTest {
 
-    // Helper implementing the backoff formula from ConnectionManager
-    private fun getNextDelay(current: Long): Long {
-        if (current <= 0) return Packet.RECONNECT_INITIAL_MS
-        val next = (current * Packet.RECONNECT_MULTIPLIER).toLong()
-        return next.coerceAtMost(Packet.RECONNECT_MAX_MS)
-    }
+    private fun getNextDelay(current: Long) = PeerRetries.nextDelay(current)
 
     @Test
     fun testInitialDelay() {

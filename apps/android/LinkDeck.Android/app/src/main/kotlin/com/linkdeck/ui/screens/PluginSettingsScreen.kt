@@ -62,9 +62,18 @@ fun PluginSettingsScreen(
         else -> "Offline"
     }
     var events by remember(connection) { mutableStateOf(emptyList<FeatureEvent>()) }
-    LaunchedEffect(connection) {
-        if (connection != null) while (true) {
-            events = connection.activity.snapshot()
+    var health by remember(deviceId, connection) { mutableStateOf("") }
+    LaunchedEffect(deviceId, connection, device?.connectionPaused) {
+        while (device != null && !device.connectionPaused) {
+            events = connection?.activity?.snapshot().orEmpty()
+            health = when {
+                connection != null -> {
+                    val ping = connection.roundTripTimeMs.get().takeIf { it > 0 }?.let { "$it ms" } ?: "measuring"
+                    "Ping $ping · Last packet ${connection.lastContactMs / 1000} s ago"
+                }
+                service.connectionManager.retryPending(deviceId) -> "Retrying automatically"
+                else -> "Waiting for discovery"
+            }
             delay(1000)
         }
     }
@@ -125,6 +134,7 @@ fun PluginSettingsScreen(
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(device.deviceName, style = MaterialTheme.typography.titleLarge)
                         Text(status, color = MaterialTheme.colorScheme.primary)
+                        if (!device.connectionPaused && health.isNotEmpty()) Text(health, style = MaterialTheme.typography.bodySmall)
                         Text("Last connected · ${DateFormat.getDateTimeInstance().format(Date(device.lastSeen))}",
                             style = MaterialTheme.typography.bodySmall)
                         Text("Device ID", style = MaterialTheme.typography.labelMedium)

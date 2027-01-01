@@ -57,6 +57,18 @@ class DeviceConnection(
     override var remoteFingerprint: String? = null
         private set
 
+    internal var priority = ConnectionPriority(!isIncoming, identity.id, if (isIncoming) socket.port else socket.localPort)
+        private set
+
+    internal var supportsResume = false
+        private set
+
+    internal fun observeIdentity(packet: Packet) {
+        supportsResume = packet.body["fileResume"]?.toString() == "1"
+        if (isIncoming) priority = priority.copy(clientTime = packet.id)
+    }
+
+    internal val sessionToken = Any()
     internal val activity = SessionActivity()
     internal var capabilities: Set<String>? = null
         private set
@@ -70,7 +82,8 @@ class DeviceConnection(
     private var writerJob: Job? = null
     private var heartbeatJob: Job? = null
 
-    private val lastReceivedTime = AtomicLong(System.currentTimeMillis())
+    private val lastReceivedTime = AtomicLong(android.os.SystemClock.elapsedRealtime())
+    val lastContactMs: Long get() = (android.os.SystemClock.elapsedRealtime() - lastReceivedTime.get()).coerceAtLeast(0)
 
     // Rate limiter: timestamps of packets received in current 1-second window
     private val rateWindow = ConcurrentLinkedQueue<Long>()
@@ -150,7 +163,7 @@ class DeviceConnection(
             try {
                 while (isActive && !isClosed.get()) {
                     val packet = framer.readPacket() ?: break // EOF
-                    lastReceivedTime.set(System.currentTimeMillis())
+                    lastReceivedTime.set(android.os.SystemClock.elapsedRealtime())
 
                     // Rate limiting check
                     if (isRateLimited()) {
@@ -209,7 +222,7 @@ class DeviceConnection(
                 if (isClosed.get()) break
 
                 val now = System.currentTimeMillis()
-                val elapsedSinceLast = now - lastReceivedTime.get()
+                val elapsedSinceLast = lastContactMs
 
                 if (elapsedSinceLast > Packet.HEARTBEAT_TIMEOUT_MS) {
                     Logger.w("DeviceConnection", "Heartbeat timeout (${elapsedSinceLast}ms > ${Packet.HEARTBEAT_TIMEOUT_MS}ms) for $remoteDeviceId")

@@ -38,8 +38,8 @@ To regenerate the branding assets after changing the source image, install Pillo
 
 ### Install the packaged applications
 
-1. Download and run [LinkDeck for Windows](https://github.com/joshannn/linkdeck/releases/download/v1.2.0/LinkDeck-Setup-1.2.0.exe).
-2. Download and install [LinkDeck for Android](https://github.com/joshannn/linkdeck/releases/download/v1.2.0/LinkDeck-Android-1.2.0.apk). The APK is signed with the LinkDeck debug key and uses package ID `com.linkdeck.debug`; version 1.2.0 uses version code 9 for updates from 1.1.6 (version code 8).
+1. Download and run [LinkDeck for Windows](https://github.com/joshannn/linkdeck/releases/download/v1.3.0/LinkDeck-Setup-1.3.0.exe).
+2. Download and install [LinkDeck for Android](https://github.com/joshannn/linkdeck/releases/download/v1.3.0/LinkDeck-Android-1.3.0.apk). The APK is signed with the LinkDeck debug key and uses package ID `com.linkdeck.debug`; version 1.3.0 uses version code 10 and updates the matching 1.2.0 APK in place.
 3. Allow LinkDeck through Windows Firewall for the trusted LAN. The LinkDeck rule covers TCP `17160–17260` and UDP `17160`.
 4. Start both apps, pair the devices using the confirmation shown on each, then select a feature from the Android device list.
 
@@ -62,9 +62,16 @@ From the repository root:
 powershell -ExecutionPolicy Bypass -File packaging\windows\build-installer.ps1
 ```
 
-The script publishes a self-contained Windows x64 app and writes `distribution/releases/LinkDeck-Setup-1.2.0.exe`. It also signs a sparse identity package using a local development certificate so Windows can offer notification-listener access. The optional installer task trusts the self-signed public certificate in the machine-wide Trusted Root store (with UAC); the private key remains in the Windows certificate store and must never be committed. The user must enable notification access from LinkDeck's tray menu and accept Windows' permission prompt. A public code-signing certificate is needed for friction-free production distribution.
+The script publishes a self-contained Windows x64 app and writes `distribution/releases/LinkDeck-Setup-1.3.0.exe`. It also signs a sparse identity package using a local development certificate so Windows can offer notification-listener access. The optional installer task trusts the self-signed public certificate in the machine-wide Trusted Root store (with UAC); the private key remains in the Windows certificate store and must never be committed. The user must enable notification access from LinkDeck's tray menu and accept Windows' permission prompt. A public code-signing certificate is needed for friction-free production distribution.
 
-## Device privacy in 1.2.0
+## What's new in 1.3.0
+
+- Windows shows one connection alert per phone across rapid reconnects. Open device privacy to check ping, last contact and retry status.
+- Each pairing has its own in-memory clipboard history for the last 30 texts within one hour. A text stays unconfirmed until the other device reports copying it. For images, use **Copy PNG to PC** on Android or **Send Clipboard to Phone** on Windows.
+- To resume an interrupted transfer, select the same unchanged file again within 24 hours. Both devices need 1.3.0. The receiver can retain four partial downloads of up to 512 MiB each. A missing or expired checkpoint starts a full transfer.
+- Use **Find PC** on Android or **Find My Phone** in the Windows tray. You can stop ringing remotely. Each ring lasts up to 30 seconds.
+
+## Device privacy
 
 Open **Paired Devices → Privacy** on Android or **Settings → Devices & privacy → Privacy center** on Windows. Review each device's identity, advertised capabilities, recent activity and permissions. Android saves switches immediately. Windows applies changes with **Save changes** and respects global plugin settings.
 
@@ -72,7 +79,7 @@ Open **Paired Devices → Privacy** on Android or **Settings → Devices & priva
 
 For a targeted Android clipboard send, open the Quick Settings tile or notification and select the PC. Automatic sync can send to every permitted PC. Disable it for manual-only sharing.
 
-See [release notes](docs/RELEASE_NOTES_1.2.0.md) for migration details and verification limits.
+See [release notes](docs/RELEASE_NOTES_1.3.0.md) for migration details and verification limits.
 
 ## Screen sharing
 

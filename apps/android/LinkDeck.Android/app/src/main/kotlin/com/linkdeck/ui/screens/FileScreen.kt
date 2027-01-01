@@ -148,6 +148,8 @@ fun FileScreen(
                 Text("Browse Shared PC Folders")
             }
 
+            Text("Interrupted? Send the same file again within 24 hours to resume on compatible devices (up to 512 MiB).",
+                style = MaterialTheme.typography.bodySmall)
             activeTransfer?.let { prog ->
                 Card(modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.padding(14.dp)) {

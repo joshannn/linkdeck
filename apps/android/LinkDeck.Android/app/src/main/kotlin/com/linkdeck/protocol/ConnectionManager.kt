@@ -9,7 +9,8 @@ import com.linkdeck.util.Logger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -35,6 +36,8 @@ class ConnectionManager(
     private val localPlugins: List<String>,
     private val onPacketReceived: (DeviceConnection, Packet) -> Unit
 ) {
+    @Volatile internal var onForgotten: ((String, String) -> Unit)? = null
+
     private var serverSocket: SSLServerSocket? = null
     private var serverJob: Job? = null
 
@@ -45,9 +48,8 @@ class ConnectionManager(
     private val _activeConnections = MutableStateFlow<Map<String, DeviceConnection>>(emptyMap())
     val activeConnections: StateFlow<Map<String, DeviceConnection>> = _activeConnections.asStateFlow()
 
-    // Reconnect state: deviceId -> current backoff delay in ms
-    private val backoffDelays = ConcurrentHashMap<String, Long>()
-    private val reconnectJobs = ConcurrentHashMap<String, Job>()
+    private val retries = PeerRetries(scope)
+    fun retryPending(id: String) = retries.pending(id)
 
     // Last known address: deviceId -> host
     private val knownHosts = ConcurrentHashMap<String, String>()
@@ -67,13 +69,12 @@ class ConnectionManager(
         pairingManager.stopPairing()
         unregisterNetworkCallback()
         stopServer()
-        reconnectJobs.values.forEach { it.cancel() }
-        reconnectJobs.clear()
+        retries.stop()
         connections.values.forEach { it.close("Manager stopping") }
         connections.clear()
         pendingConnections.forEach { it.close("Manager stopping") }
         pendingConnections.clear()
-        _activeConnections.value = emptyMap()
+        publishConnections()
         Logger.i("ConnectionManager", "Connection manager stopped")
     }
 
@@ -133,7 +134,7 @@ class ConnectionManager(
 
     private fun openConnection(
         socket: SSLSocket, incoming: Boolean, intent: PairingManager.OutgoingIntent? = null
-    ) {
+    ): DeviceConnection {
         val conn = DeviceConnection(
             socket = socket, scope = scope, isIncoming = incoming,
             authorize = { peer, type, sending -> FeatureAccess.allows(owner(peer), type, sending) },
@@ -146,6 +147,7 @@ class ConnectionManager(
         )
         pendingConnections.add(conn)
         if (stopped) conn.close("Manager stopping") else conn.start()
+        return conn
     }
 
     fun connectToDevice(host: String, port: Int = Packet.TCP_PORT, expectedFingerprint: String? = null) {
@@ -159,15 +161,23 @@ class ConnectionManager(
         connect(host, port, null, intent)
     }
 
-    private fun connect(host: String, port: Int, fingerprint: String?, intent: PairingManager.OutgoingIntent?) {
+    private fun connect(host: String, port: Int, fingerprint: String?, intent: PairingManager.OutgoingIntent?): Job? {
         // Explicit pairing always owns a fresh socket. A discovery or reconnect socket
         // on the same host must never inherit that intent.
-        if (intent == null && !connectingHosts.add(host)) return
-        scope.launch(Dispatchers.IO) {
+        if (stopped || (intent == null && !connectingHosts.add(host))) return null
+        return scope.launch(Dispatchers.IO) {
             try {
                 val socket = tlsSocketFactory.createClientSocket(host, port, fingerprint)
                 try {
-                    openConnection(socket, incoming = false, intent = intent)
+                    val peer = openConnection(socket, incoming = false, intent = intent)
+                    if (fingerprint != null) {
+                        // Keep the dial reserved through authentication, not just the TLS handshake.
+                        val ready = withTimeoutOrNull(10_000) {
+                            peer.state.first { it !is ConnectionState.Connected }
+                        }
+                        if (ready == null && peer.state.value is ConnectionState.Connected)
+                            peer.close("Identity timeout")
+                    }
                 } catch (e: Exception) {
                     socket.close()
                     throw e
@@ -203,22 +213,32 @@ class ConnectionManager(
         resetBackoff(device.deviceId)
         val nearby = discovered?.takeIf { it.deviceId == device.deviceId }
         val host = nearby?.host ?: knownHosts[device.deviceId]
-        if (host != null) connectToDevice(host, nearby?.port ?: Packet.TCP_PORT, current.certFingerprint)
+        if (host != null) {
+            connectToDevice(host, nearby?.port ?: Packet.TCP_PORT, current.certFingerprint)
+            scheduleReconnect(device.deviceId)
+        }
         return true
     }
 
     fun unpairDevice(device: PairedDevice): Boolean {
         val deviceId = device.deviceId
         if (!pairingManager.unpairDevice(deviceId, device.certFingerprint)) return false
+        onForgotten?.invoke(deviceId, device.certFingerprint)
         knownHosts.remove(deviceId)
         connections.remove(deviceId)?.let { conn ->
             conn.send(Packet.pairUnpair())
             conn.close("Unpaired by user")
-            _activeConnections.value = connections.toMap()
+            publishConnections()
         }
         pendingConnections.filter { it.remoteDeviceId == deviceId }.forEach { it.close("Unpaired by user") }
         resetBackoff(deviceId)
         return true
+    }
+
+    // Serialize snapshot construction with publication. A slow old callback cannot
+    // overwrite the latest view after a second peer connects or disconnects.
+    @Synchronized private fun publishConnections() {
+        _activeConnections.value = if (stopped) emptyMap() else connections.toMap()
     }
 
     private fun owner(connection: DeviceConnection): PairedDevice? {
@@ -231,18 +251,34 @@ class ConnectionManager(
     private fun activate(connection: DeviceConnection) {
         val id = connection.remoteDeviceId ?: return
         if (stopped || !pendingConnections.remove(connection) || !connection.setPaired()) return
-        knownHosts[id] = connection.socket.inetAddress.hostAddress ?: ""
-        val previous = connections.put(id, connection)
+        var previous: DeviceConnection? = null
+        val winner = connections.compute(id) { _, existing ->
+            if (connection.state.value !is ConnectionState.Paired || stopped) existing
+            else if (existing != null && owner(existing) != null && !connection.priority.winsOver(existing.priority)) {
+                existing
+            } else {
+                previous = existing
+                connection
+            }
+        }
+        if (winner !== connection) {
+            connection.close("Redundant paired connection")
+            return
+        }
         if (owner(connection) == null) {
             connection.close("Pairing changed or paused")
             previous?.close("Pairing changed or paused")
             return
         }
-        _activeConnections.value = connections.toMap()
+        connection.socket.inetAddress?.hostAddress?.let { knownHosts[id] = it }
         resetBackoff(id)
+        publishConnections()
         previous?.close("Replaced by authenticated connection")
         // A disconnect may have raced registration while this socket was still pending.
-        if (connection.state.value is ConnectionState.Disconnected) handleDisconnected(connection)
+        if (connection.state.value is ConnectionState.Disconnected) {
+            handleDisconnected(connection)
+            scheduleReconnect(id)
+        }
     }
 
     private fun beginPairing(connection: DeviceConnection, intent: PairingManager.OutgoingIntent?) {
@@ -280,6 +316,7 @@ class ConnectionManager(
                     connection.close("Connection paused")
                     return
                 }
+                connection.observeIdentity(packet)
                 connection.setIdentity(id, name, SessionActivity.capabilities(packet.body["plugins"]))
                 if (paired != null) {
                     pairingManager.abandon(intent)
@@ -307,8 +344,9 @@ class ConnectionManager(
                 if (packet.type == PacketType.PAIR_UNPAIR) {
                     val device = owner(connection) ?: return
                     if (!connections.remove(device.deviceId, connection)) return
-                    _activeConnections.value = connections.toMap()
-                    pairingManager.unpairDevice(device.deviceId, device.certFingerprint)
+                    publishConnections()
+                    if (pairingManager.unpairDevice(device.deviceId, device.certFingerprint))
+                        onForgotten?.invoke(device.deviceId, device.certFingerprint)
                     connection.close("Unpaired by remote device")
                 } else if (owner(connection) != null) {
                     val allowed = connection.allows(packet.type, sending = false)
@@ -324,43 +362,23 @@ class ConnectionManager(
         pairingManager.disconnected(connection)
         val id = connection.remoteDeviceId ?: return
         if (!connections.remove(id, connection)) return
-        _activeConnections.value = connections.toMap()
+        publishConnections()
         if (!stopped && pairingManager.getPairedDevice(id)?.connectionPaused == false) scheduleReconnect(id)
     }
 
-    /**
-     * Exponential backoff reconnect:
-     * Delays: 1s -> 2s -> 4s -> 8s -> 16s -> 30s (cap)
-     */
-    fun getNextBackoffDelay(currentDelay: Long): Long {
-        if (currentDelay <= 0) return Packet.RECONNECT_INITIAL_MS
-        val next = (currentDelay * Packet.RECONNECT_MULTIPLIER).toLong()
-        return next.coerceAtMost(Packet.RECONNECT_MAX_MS)
-    }
-
-    private fun scheduleReconnect(deviceId: String) {
-        val currentDelay = backoffDelays[deviceId] ?: 0L
-        val nextDelay = getNextBackoffDelay(currentDelay)
-        backoffDelays[deviceId] = nextDelay
-
-        reconnectJobs[deviceId]?.cancel()
-        reconnectJobs[deviceId] = scope.launch(Dispatchers.IO) {
-            Logger.d("ConnectionManager", "Scheduling reconnect to $deviceId in ${nextDelay}ms")
-            delay(nextDelay)
-            if (!isActive) return@launch
-
-            val host = knownHosts[deviceId]
-            val paired = pairingManager.getPairedDevice(deviceId)
-            if (host != null && paired?.connectionPaused == false) {
-                connectToDevice(host, Packet.TCP_PORT, paired.certFingerprint)
-            }
+    private fun scheduleReconnect(id: String) {
+        val pin = pairingManager.getPairedDevice(id)?.certFingerprint ?: return
+        retries.schedule(id, eligible = {
+            val paired = pairingManager.getPairedDevice(id)
+            !stopped && !connections.containsKey(id) && knownHosts.containsKey(id) &&
+                paired != null && !paired.connectionPaused && paired.certFingerprint == pin
+        }) {
+            val job = knownHosts[id]?.let { connect(it, Packet.TCP_PORT, pin, null) }
+            job?.join()
         }
     }
 
-    private fun resetBackoff(deviceId: String) {
-        backoffDelays.remove(deviceId)
-        reconnectJobs.remove(deviceId)?.cancel()
-    }
+    private fun resetBackoff(deviceId: String) = retries.reset(deviceId)
 
     /**
      * Instantly triggers reconnect attempts for all paired disconnected devices
@@ -374,6 +392,7 @@ class ConnectionManager(
                 val host = knownHosts[paired.deviceId]
                 if (host != null) {
                     connectToDevice(host, Packet.TCP_PORT, paired.certFingerprint)
+                    scheduleReconnect(paired.deviceId)
                 }
             }
         }

@@ -32,14 +32,16 @@ namespace LinkDeck.Core.Protocol
         // An identity claim alone must not reserve a device ID or replace an open dialog.
         private readonly HashSet<DeviceConnection> _pendingConnections = new();
         private readonly ConcurrentDictionary<string, byte> _connectingHosts = new();
-        private readonly ConcurrentDictionary<string, long> _backoffDelays = new();
-        private readonly ConcurrentDictionary<string, CancellationTokenSource> _reconnectCts = new();
+        private readonly PeerRetries _retries = new();
+        private volatile bool _stopped;
+        public bool RetryPending(string id) => _retries.Pending(id);
         private readonly ConcurrentDictionary<string, string> _knownHosts = new();
 
         private TcpListener? _listener;
         private CancellationTokenSource? _serverCts;
         private Task? _acceptTask;
 
+        internal event Action<string, string>? DeviceForgotten;
         public event Action<PairingRequest>? PairingRequested;
         public event Action<DeviceConnection, Packet>? PacketReceived;
         public event Action<DeviceConnection>? DeviceConnected;
@@ -84,6 +86,7 @@ namespace LinkDeck.Core.Protocol
                 _ = ConnectToDeviceAsync(discovered.Host, discovered.Port, current.CertFingerprint);
             else if (_knownHosts.TryGetValue(device.DeviceId, out var host))
                 _ = ConnectToDeviceAsync(host, Packet.TcpPort, current.CertFingerprint);
+            ScheduleReconnect(device.DeviceId);
             return true;
         }
 
@@ -96,6 +99,7 @@ namespace LinkDeck.Core.Protocol
                 _connections.TryGetValue(device.DeviceId, out connection);
                 _knownHosts.TryRemove(device.DeviceId, out _);
             }
+            DeviceForgotten?.Invoke(device.DeviceId, device.CertFingerprint);
             ResetBackoff(device.DeviceId);
             connection?.Send(Packet.PairUnpair());
             connection?.Close("Forgotten locally");
@@ -104,6 +108,7 @@ namespace LinkDeck.Core.Protocol
 
         public void Start()
         {
+            _stopped = false;
             _serverCts = new CancellationTokenSource();
             _listener = new TcpListener(IPAddress.Any, Packet.TcpPort);
             _listener.Start();
@@ -113,16 +118,12 @@ namespace LinkDeck.Core.Protocol
 
         public void Stop()
         {
+            _stopped = true;
             _serverCts?.Cancel();
             try { _listener?.Stop(); } catch { }
             _listener = null;
 
-            foreach (var cts in _reconnectCts.Values)
-            {
-                cts.Cancel();
-                cts.Dispose();
-            }
-            _reconnectCts.Clear();
+            _retries.Stop();
 
             foreach (var conn in _connections.Values)
             {
@@ -160,7 +161,7 @@ namespace LinkDeck.Core.Protocol
                         continue;
                     }
 
-                    _ = Task.Run(() => HandleIncomingClientAsync(tcpClient, token), token);
+                    _ = HandleIncomingClientAsync(tcpClient, token);
                 }
                 catch (OperationCanceledException)
                 {
@@ -183,13 +184,14 @@ namespace LinkDeck.Core.Protocol
             {
                 var sslStream = _tlsManager.CreateSslStream(tcpClient.GetStream(), false);
                 await _tlsManager.AuthenticateAsServerAsync(sslStream, cancellationToken).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
 
                 var conn = new DeviceConnection(tcpClient, sslStream, isIncoming: true, Authorize);
                 conn.PacketReceived += OnConnectionPacketReceived;
                 conn.Disconnected += OnConnectionDisconnected;
 
                 // Send identity packet immediately
-                conn.Send(Packet.Identity(
+                conn.Start(Packet.Identity(
                     _appSettings.Data.DeviceId,
                     _appSettings.Data.DeviceName,
                     "desktop",
@@ -206,35 +208,56 @@ namespace LinkDeck.Core.Protocol
 
         public async Task ConnectToDeviceAsync(string host, int port = Packet.TcpPort, string? expectedFingerprint = null, CancellationToken cancellationToken = default)
         {
-            if (!_connectingHosts.TryAdd(host, 1))
+            if (_stopped || !_connectingHosts.TryAdd(host, 1))
             {
                 return;
             }
 
+            TcpClient? tcpClient = null;
             try
             {
                 FileLogger.Info("ConnectionManager", $"Connecting to remote device at {host}:{port}");
-                var tcpClient = new TcpClient();
+                tcpClient = new TcpClient();
                 await tcpClient.ConnectAsync(host, port, cancellationToken).ConfigureAwait(false);
 
                 var sslStream = _tlsManager.CreateSslStream(tcpClient.GetStream(), false, expectedFingerprint);
                 await _tlsManager.AuthenticateAsClientAsync(sslStream, host, cancellationToken).ConfigureAwait(false);
 
+                cancellationToken.ThrowIfCancellationRequested();
+                if (_stopped) { tcpClient.Dispose(); return; }
                 var conn = new DeviceConnection(tcpClient, sslStream, isIncoming: false, Authorize);
+                var identified = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                void Identity(DeviceConnection peer, Packet packet)
+                {
+                    if (packet.Type == PacketTypes.Identity) identified.TrySetResult();
+                }
+                void Closed(DeviceConnection peer, string reason) => identified.TrySetResult();
                 conn.PacketReceived += OnConnectionPacketReceived;
                 conn.Disconnected += OnConnectionDisconnected;
+                conn.PacketReceived += Identity;
+                conn.Disconnected += Closed;
 
                 // Send identity packet immediately
-                conn.Send(Packet.Identity(
+                conn.Start(Packet.Identity(
                     _appSettings.Data.DeviceId,
                     _appSettings.Data.DeviceName,
                     "desktop",
                     Packet.TcpPort,
                     _appSettings.Data.EnabledPlugins
                 ));
+                tcpClient = null; // DeviceConnection now owns the socket
+                try { await identified.Task.WaitAsync(TimeSpan.FromSeconds(10), cancellationToken).ConfigureAwait(false); }
+                catch (TimeoutException) { if (conn.State == DeviceConnectionState.Connected) conn.Close("Identity timeout"); }
+                catch (OperationCanceledException) { if (conn.State == DeviceConnectionState.Connected) conn.Close("Retry cancelled"); }
+                finally
+                {
+                    conn.PacketReceived -= Identity;
+                    conn.Disconnected -= Closed;
+                }
             }
             catch (Exception ex)
             {
+                tcpClient?.Dispose();
                 FileLogger.Warning("ConnectionManager", $"Failed to connect to {host}:{port}: {ex.Message}");
             }
             finally
@@ -253,7 +276,7 @@ namespace LinkDeck.Core.Protocol
             if (request.Peer is not DeviceConnection conn) return false;
             lock (_consent)
             {
-                if (!_pendingConnections.Contains(conn) ||
+                if (_stopped || !_pendingConnections.Contains(conn) ||
                     _pairingManager.IsPaired(request.DeviceId) || !_consent.TryApprove(request, conn))
                     return false;
 
@@ -264,13 +287,16 @@ namespace LinkDeck.Core.Protocol
                     conn.Close("Could not persist approval");
                     return false;
                 }
-                conn.SetPaired(request.DeviceId, request.DeviceName);
+                if (!conn.TrySetPaired(request.DeviceId, request.DeviceName))
+                {
+                    _pairingManager.Unpair(request.DeviceId);
+                    return false;
+                }
                 _connections[request.DeviceId] = conn;
             }
             RememberHost(conn, request.DeviceId);
             conn.Send(Packet.PairAccept());
-            ResetBackoff(request.DeviceId);
-            DeviceConnected?.Invoke(conn);
+            NotifyConnected(conn, request.DeviceId);
             return true;
         }
 
@@ -322,6 +348,7 @@ namespace LinkDeck.Core.Protocol
                     {
                         if (Owner(connection) is not { } device) return;
                         _pairingManager.Unpair(device.DeviceId);
+                        DeviceForgotten?.Invoke(device.DeviceId, device.CertFingerprint);
                     }
                     connection.Close("Unpaired by phone");
                     break;
@@ -337,15 +364,13 @@ namespace LinkDeck.Core.Protocol
 
         private void RememberHost(DeviceConnection connection, string devId)
         {
-            if (connection.Socket.RemoteEndPoint is IPEndPoint remoteEp)
-            {
-                var ip = remoteEp.Address.IsIPv4MappedToIPv6 ? remoteEp.Address.MapToIPv4() : remoteEp.Address;
-                _knownHosts[devId] = ip.ToString();
-            }
+            var address = connection.RemoteEndpoint.Address;
+            _knownHosts[devId] = (address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address).ToString();
         }
 
         private void HandleIdentityPacket(DeviceConnection connection, Packet packet)
         {
+            if (_stopped) { connection.Close("Server stopping"); return; }
             if (connection.RemoteDeviceId != null || connection.State != DeviceConnectionState.Connected) return;
             var body = packet.Body;
             if (!body.TryGetProperty("deviceId", out var idProp)) return;
@@ -357,6 +382,7 @@ namespace LinkDeck.Core.Protocol
             var remoteFp = connection.RemoteFingerprint;
             if (remoteFp == null) return;
 
+            connection.ObserveIdentity(packet);
             connection.Capabilities = SessionActivity.Capabilities(body);
             var paired = _pairingManager.GetPairedDevice(devId);
             if (paired != null)
@@ -373,31 +399,34 @@ namespace LinkDeck.Core.Protocol
                 lock (_consent)
                 {
                     var current = _pairingManager.GetPairedDevice(devId);
-                    if (current == null || current.ConnectionPaused || !string.Equals(current.CertFingerprint, remoteFp,
+                    if (_stopped || current == null || current.ConnectionPaused || !string.Equals(current.CertFingerprint, remoteFp,
                             StringComparison.OrdinalIgnoreCase) || connection.State != DeviceConnectionState.Connected)
                     {
                         connection.Close("Pairing changed");
                         return;
                     }
+                    if (_connections.TryGetValue(devId, out previous) && Owner(previous) != null &&
+                        !connection.Priority.WinsOver(previous.Priority))
+                    {
+                        connection.Close("Redundant paired connection");
+                        return;
+                    }
+                    if (!connection.TrySetPaired(devId, devName)) return;
                     RememberHost(connection, devId);
-                    connection.SetPaired(devId, devName);
-                    _connections.TryGetValue(devId, out previous);
                     _connections[devId] = connection;
                 }
                 previous?.Close("Replaced by authenticated connection");
                 _pairingManager.MarkSeen(devId);
-                ResetBackoff(devId);
-
-                FileLogger.Info("ConnectionManager", $"Authenticated paired connection: {devName} ({devId})");
-                DeviceConnected?.Invoke(connection);
+                NotifyConnected(connection, devId);
             }
             else
             {
                 connection.SetIdentity(devId, devName);
                 lock (_consent)
                 {
-                    if (connection.State == DeviceConnectionState.Connected)
+                    if (!_stopped && connection.State == DeviceConnectionState.Connected)
                         _pendingConnections.Add(connection);
+                    else connection.Close("Connection unavailable");
                 }
                 FileLogger.Info("ConnectionManager", $"Unpaired device connected: {devName} ({devId})");
             }
@@ -415,6 +444,16 @@ namespace LinkDeck.Core.Protocol
                 request = _consent.Receive(packet.Type, connection, _tlsManager.LocalCertificateFingerprint);
             }
             if (request != null) PairingRequested?.Invoke(request);
+        }
+
+        private void NotifyConnected(DeviceConnection connection, string id)
+        {
+            lock (_consent)
+            {
+                if (_stopped || Owner(connection) == null) return;
+                ResetBackoff(id);
+            }
+            DeviceConnected?.Invoke(connection);
         }
 
         private void OnConnectionDisconnected(DeviceConnection connection, string reason)
@@ -437,43 +476,17 @@ namespace LinkDeck.Core.Protocol
             return Math.Min(next, Packet.ReconnectMaxMs);
         }
 
-        private void ScheduleReconnect(string deviceId)
+        private void ScheduleReconnect(string id)
         {
-            var current = _backoffDelays.GetOrAdd(deviceId, 0);
-            var next = GetNextBackoffDelay(current);
-            _backoffDelays[deviceId] = next;
-
-            if (_reconnectCts.TryRemove(deviceId, out var existingCts))
-            {
-                existingCts.Cancel();
-                existingCts.Dispose();
-            }
-
-            var cts = new CancellationTokenSource();
-            _reconnectCts[deviceId] = cts;
-
-            Task.Delay((int)next, cts.Token).ContinueWith(async t =>
-            {
-                if (!t.IsCanceled)
-                {
-                    var paired = _pairingManager.GetPairedDevice(deviceId);
-                    if (paired?.ConnectionPaused == false && _knownHosts.TryGetValue(deviceId, out var host))
-                    {
-                        await ConnectToDeviceAsync(host, Packet.TcpPort, paired.CertFingerprint, cts.Token).ConfigureAwait(false);
-                    }
-                }
-            }, TaskScheduler.Default);
+            var pin = _pairingManager.GetPairedDevice(id)?.CertFingerprint;
+            if (pin == null) return;
+            _retries.Schedule(id, () => !_stopped && !_connections.ContainsKey(id) && _knownHosts.ContainsKey(id) &&
+                _pairingManager.GetPairedDevice(id) is { ConnectionPaused: false } paired && paired.CertFingerprint == pin,
+                token => _knownHosts.TryGetValue(id, out var host)
+                    ? ConnectToDeviceAsync(host, Packet.TcpPort, pin, token) : Task.CompletedTask);
         }
 
-        private void ResetBackoff(string deviceId)
-        {
-            _backoffDelays.TryRemove(deviceId, out _);
-            if (_reconnectCts.TryRemove(deviceId, out var cts))
-            {
-                cts.Cancel();
-                cts.Dispose();
-            }
-        }
+        private void ResetBackoff(string deviceId) => _retries.Reset(deviceId);
 
         public void RetryAllDisconnectedNow()
         {
@@ -486,6 +499,7 @@ namespace LinkDeck.Core.Protocol
                     if (_knownHosts.TryGetValue(paired.DeviceId, out var host))
                     {
                         _ = ConnectToDeviceAsync(host, Packet.TcpPort, paired.CertFingerprint);
+                        ScheduleReconnect(paired.DeviceId);
                     }
                 }
             }

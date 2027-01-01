@@ -1,0 +1,3 @@
+{"id":10,"type":"linkdeck.clipboard.content","body":{"text":"legacy","isImage":false},"payloadSize":0,"payloadPort":0,"payloadChecksum":""}
+{"id":11,"type":"linkdeck.clipboard.content","body":{"text":"fixture","isImage":false,"receiptId":"1234567890abcdef1234567890abcdef"},"payloadSize":0,"payloadPort":0,"payloadChecksum":""}
+{"id":12,"type":"linkdeck.clipboard.received","body":{"receiptId":"1234567890abcdef1234567890abcdef"},"payloadSize":0,"payloadPort":0,"payloadChecksum":""}

@@ -87,13 +87,14 @@ class FilePlugin(
 
     private fun receiveIncomingFile(connection: DeviceConnection, packet: Packet) {
         val body = packet.body
-        val fileName = body["filename"]?.jsonPrimitive?.content ?: "download.bin"
+        val fileName = File(body["filename"]?.jsonPrimitive?.content.orEmpty()).name
+            .takeUnless { it.isBlank() || it == "." || it == ".." } ?: "download.bin"
         val size = packet.payloadSize
         val host = connection.socket.inetAddress.hostAddress ?: return
 
         Logger.i("FilePlugin", "Receiving incoming file from PC: $fileName ($size bytes)")
 
-        val transferId = "dl_${System.currentTimeMillis()}"
+        val transferId = "dl_${java.util.UUID.randomUUID()}"
         fileTransferManager.receivePayload(
             transferId = transferId,
             host = host,
@@ -136,8 +137,13 @@ class FilePlugin(
                     fileName
                 )
                 if (newDocUri != null) {
-                    context.contentResolver.openOutputStream(newDocUri)?.use { out ->
-                        FileInputStream(tempFile).use { input -> input.copyTo(out) }
+                    try {
+                        checkNotNull(context.contentResolver.openOutputStream(newDocUri)).use { out ->
+                            FileInputStream(tempFile).use { input -> check(input.copyTo(out) == tempFile.length()) }
+                        }
+                    } catch (e: Exception) {
+                        runCatching { DocumentsContract.deleteDocument(context.contentResolver, newDocUri) }
+                        throw e
                     }
                     tempFile.delete()
                     return newDocUri.toString()
@@ -153,12 +159,17 @@ class FilePlugin(
                 val resolver = context.contentResolver
                 val itemUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
                 if (itemUri != null) {
-                    resolver.openOutputStream(itemUri)?.use { out ->
-                        FileInputStream(tempFile).use { input -> input.copyTo(out) }
+                    try {
+                        checkNotNull(resolver.openOutputStream(itemUri)).use { out ->
+                            FileInputStream(tempFile).use { input -> check(input.copyTo(out) == tempFile.length()) }
+                        }
+                        values.clear()
+                        values.put(MediaStore.Downloads.IS_PENDING, 0)
+                        check(resolver.update(itemUri, values, null, null) == 1)
+                    } catch (e: Exception) {
+                        runCatching { resolver.delete(itemUri, null, null) }
+                        throw e
                     }
-                    values.clear()
-                    values.put(MediaStore.Downloads.IS_PENDING, 0)
-                    resolver.update(itemUri, values, null, null)
                     tempFile.delete()
                     return itemUri.toString()
                 }
@@ -169,8 +180,18 @@ class FilePlugin(
         return tempFile.absolutePath
     }
 
+    private fun sharedDocument(tree: Uri, id: String): Uri {
+        val rootId = DocumentsContract.getTreeDocumentId(tree)
+        val root = DocumentsContract.buildDocumentUriUsingTree(tree, rootId)
+        val child = DocumentsContract.buildDocumentUriUsingTree(tree, id)
+        require(id == rootId || DocumentsContract.isChildDocument(context.contentResolver, root, child)) {
+            "Document is outside the shared folder"
+        }
+        return child
+    }
+
     private fun handleIncomingBrowseRequest(connection: DeviceConnection, packet: Packet) {
-        scope.launch {
+        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
             val entries = mutableListOf<JsonObject>()
             val sharedUriStr = preferences.sharedFolderUriFlow.first()
             if (!sharedUriStr.isNullOrEmpty()) {
@@ -182,6 +203,7 @@ class FilePlugin(
                     } else {
                         reqPath
                     }
+                    sharedDocument(treeUri, docId)
                     val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId)
                     val projection = arrayOf(
                         DocumentsContract.Document.COLUMN_DOCUMENT_ID,
@@ -219,17 +241,16 @@ class FilePlugin(
     }
 
     private fun handleIncomingBrowseDownload(connection: DeviceConnection, packet: Packet) {
-        scope.launch {
+        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
             val sharedUriStr = preferences.sharedFolderUriFlow.first() ?: return@launch
             val docId = packet.body["path"]?.jsonPrimitive?.content ?: return@launch
             try {
                 val treeUri = Uri.parse(sharedUriStr)
-                val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                val docUri = sharedDocument(treeUri, docId)
                 val fileName = getFileName(docUri) ?: "download.bin"
-                val fileSize = context.contentResolver.openFileDescriptor(docUri, "r")?.use { it.statSize } ?: 0L
-                val sha256 = computeSha256(docUri)
+                val (fileSize, sha256) = measureSource(docUri, connection)
                 val inputStream = context.contentResolver.openInputStream(docUri) ?: return@launch
-                val transferId = "up_${System.currentTimeMillis()}"
+                val transferId = "up_${java.util.UUID.randomUUID()}"
                 val (port, checksum) = fileTransferManager.startSendSession(
                     transferId = transferId,
                     sourceStream = inputStream,
@@ -291,37 +312,32 @@ class FilePlugin(
         connectionManager.send(deviceId, Packet(type = PacketType.FILE_BROWSE_DOWNLOAD, body = body))
     }
 
-    private fun computeSha256(uri: Uri): String {
-        return try {
-            val digest = java.security.MessageDigest.getInstance("SHA-256")
-            val buf = ByteArray(32768)
-            context.contentResolver.openInputStream(uri)?.use { stream ->
-                while (true) {
-                    val read = stream.read(buf)
-                    if (read == -1) break
-                    digest.update(buf, 0, read)
-                }
-            } ?: return ""
-            digest.digest().joinToString("") { "%02x".format(it) }
-        } catch (_: Exception) {
-            ""
+    // Count the bytes actually hashed. Cloud-backed providers may return statSize = -1.
+    private fun measureSource(uri: Uri, peer: DeviceConnection): Pair<Long, String> {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(32768)
+        var size = 0L
+        checkNotNull(context.contentResolver.openInputStream(uri)).use { stream ->
+            while (true) {
+                check(peer.allows(PacketType.FILE_SEND, true)) { "Transfer access ended" }
+                val read = stream.read(buf)
+                if (read == -1) break
+                digest.update(buf, 0, read)
+                size += read
+            }
         }
+        return size to digest.digest().joinToString("") { "%02x".format(it) }
     }
 
     fun sendFileToPc(deviceId: String, uri: Uri) {
-        scope.launch {
+        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
             try {
                 val contentResolver = context.contentResolver
                 val fileName = getFileName(uri) ?: "upload.bin"
-                val fileSize = contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize } ?: 0L
-                val sha256 = computeSha256(uri)
+                val conn = connectionManager.activeConnections.value[deviceId] ?: return@launch
+                val (fileSize, sha256) = measureSource(uri, conn)
                 val inputStream = contentResolver.openInputStream(uri) ?: return@launch
-
-                val conn = connectionManager.activeConnections.value[deviceId] ?: run {
-                    inputStream.close()
-                    return@launch
-                }
-                val transferId = "up_${System.currentTimeMillis()}"
+                val transferId = "up_${java.util.UUID.randomUUID()}"
 
                 val (port, checksum) = fileTransferManager.startSendSession(
                     transferId = transferId,

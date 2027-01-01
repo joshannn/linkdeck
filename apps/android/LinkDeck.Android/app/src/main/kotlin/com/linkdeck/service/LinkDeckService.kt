@@ -73,7 +73,8 @@ class LinkDeckService : Service() {
         const val ACTION_STOP = "com.linkdeck.action.STOP"
         const val ACTION_SEND_CLIPBOARD = "com.linkdeck.action.SEND_CLIPBOARD"
 
-        var instance: LinkDeckService? = null
+        // System callbacks can run before the foreground service finishes starting.
+        @Volatile var instance: LinkDeckService? = null
             private set
     }
 
@@ -127,7 +128,6 @@ class LinkDeckService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        instance = this
         Logger.i("LinkDeckService", "LinkDeckService creating")
 
         preferences = AppPreferences(this)
@@ -187,15 +187,22 @@ class LinkDeckService : Service() {
         pluginManager = PluginManager(pairingManager)
         val mediaPlugin = MediaPlugin(this@LinkDeckService, serviceScope, connectionManager, fileTransferManager)
         val volumePlugin = VolumePlugin(this@LinkDeckService, connectionManager)
-        val clipboardPlugin = ClipboardPlugin(this@LinkDeckService, preferences, connectionManager)
+        val clipboardPlugin = ClipboardPlugin(this@LinkDeckService, preferences, connectionManager, fileTransferManager)
         val powerPlugin = PowerPlugin(connectionManager)
         val inputPlugin = InputPlugin(connectionManager)
         val notifPlugin = NotificationMirrorPlugin(this@LinkDeckService, connectionManager)
+        // Resolve the active listener at action time, whichever service started first.
+        notifPlugin.onReplyReceived = { key, text ->
+            LinkDeckNotificationListenerService.instance?.replyToNotification(key, text)
+        }
+        notifPlugin.onDismissReceived = { key ->
+            LinkDeckNotificationListenerService.instance?.dismissNotification(key)
+        }
         val filePlugin = FilePlugin(this@LinkDeckService, serviceScope, preferences, connectionManager, fileTransferManager)
         val statusPlugin = StatusPlugin(this@LinkDeckService, connectionManager)
         val commandPlugin = CommandPlugin(connectionManager)
         val phonePlugin = PhonePlugin(this@LinkDeckService, connectionManager)
-        val findPhonePlugin = FindPhonePlugin(this@LinkDeckService, serviceScope, connectionManager)
+        val findPhonePlugin = FindPhonePlugin(this@LinkDeckService, serviceScope)
         val screenshotPlugin = ScreenshotPlugin(connectionManager, fileTransferManager)
         val wolPlugin = WolPlugin()
         val micPlugin = MicPlugin(connectionManager)
@@ -239,6 +246,13 @@ class LinkDeckService : Service() {
             }
         }
 
+        serviceScope.launch(Dispatchers.IO) {
+            pairingManager.pairedDevices.collect { devices ->
+                fileTransferManager.resumeCache.prune(devices.filter { "file" in it.enabledPlugins }
+                    .map { it.deviceId }.toSet())
+            }
+        }
+
         // Start network listeners
         connectionManager.start()
         discoveryManager.start()
@@ -274,7 +288,11 @@ class LinkDeckService : Service() {
             }
         }
 
-        _isReadyFlow.value = true
+        withContext(Dispatchers.Main.immediate) {
+            instance = this@LinkDeckService
+            _isReadyFlow.value = true
+            LinkDeckNotificationListenerService.instance?.publishCurrentMediaState()
+        }
         Logger.i("LinkDeckService", "Core components and network engines started")
     }
 
@@ -419,7 +437,8 @@ class LinkDeckService : Service() {
 
     override fun onDestroy() {
         Logger.i("LinkDeckService", "LinkDeckService stopping")
-        instance = null
+        if (instance === this) instance = null
+        _isReadyFlow.value = false
 
         try {
             callStateReceiver?.let { unregisterReceiver(it) }

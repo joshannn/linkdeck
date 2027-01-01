@@ -2,12 +2,12 @@ $ErrorActionPreference = 'Stop'
 
 $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
 $project = Join-Path $repoRoot 'apps\windows\LinkDeck.PC\LinkDeck.App\LinkDeck.App.csproj'
-$publishDir = Join-Path $PSScriptRoot 'publish'
-$publishStagingDir = Join-Path $env:TEMP ("LinkDeckPublish-" + [guid]::NewGuid().ToString('N'))
-$buildOutputRoot = Join-Path $env:TEMP 'LinkDeckInstallerBuildOutput'
+$buildId = [guid]::NewGuid().ToString('N')
+$publishDir = Join-Path $PSScriptRoot "build-output-$buildId"
+$buildOutputRoot = Join-Path $env:TEMP "LinkDeckInstallerBuildOutput-$buildId"
 $scriptPath = Join-Path $PSScriptRoot 'LinkDeck.iss'
 $outputDir = Join-Path $repoRoot 'distribution\releases'
-$appVersion = '1.2.0'
+$appVersion = '1.3.0'
 $identityAppManifest = Join-Path $PSScriptRoot 'LinkDeck.App.manifest'
 
 $dotnet = $null
@@ -22,10 +22,12 @@ if (-not $dotnet) { throw 'The .NET SDK executable was not found.' }
 & $dotnet publish $project --configuration Release --runtime win-x64 --self-contained true `
     -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=none `
     "-p:ApplicationManifest=$identityAppManifest" `
-    -p:BaseOutputPath=$buildOutputRoot\ "--output=$publishStagingDir"
+    -p:IncludeSourceRevisionInInformationalVersion=false `
+    "-p:BaseOutputPath=$buildOutputRoot\" "--output=$publishDir"
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE" }
-New-Item -ItemType Directory -Path $publishDir -Force | Out-Null
-Copy-Item -Path (Join-Path $publishStagingDir '*') -Destination $publishDir -Recurse -Force
+if ((Get-Item (Join-Path $publishDir 'LinkDeck.App.exe')).VersionInfo.ProductVersion -ne $appVersion) {
+    throw 'Windows application version does not match the installer version.'
+}
 
 # Windows notification access requires a signed sparse identity package with the
 # userNotificationListener capability. The user's explicit Windows permission
@@ -108,7 +110,7 @@ if (-not $compilerCandidates) {
 
 New-Item -ItemType Directory -Path $outputDir -Force | Out-Null
 $compiler = @($compilerCandidates)[0]
-$compile = Start-Process -FilePath $compiler -ArgumentList @('"' + $scriptPath + '"') -WindowStyle Hidden -Wait -PassThru
+$compile = Start-Process -FilePath $compiler -ArgumentList @("/DBuildId=$buildId", ('"' + $scriptPath + '"')) -WindowStyle Hidden -Wait -PassThru
 if ($compile.ExitCode -ne 0) { throw "Inno Setup compilation failed with exit code $($compile.ExitCode)" }
 
 $setup = Join-Path $outputDir "LinkDeck-Setup-$appVersion.exe"

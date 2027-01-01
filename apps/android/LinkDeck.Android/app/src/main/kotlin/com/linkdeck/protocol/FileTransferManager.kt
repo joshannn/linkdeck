@@ -11,15 +11,8 @@ import kotlinx.coroutines.withContext
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.File
-import java.io.FileInputStream
-import java.io.FileOutputStream
 import java.io.InputStream
-import java.io.OutputStream
-import java.security.DigestInputStream
-import java.security.DigestOutputStream
-import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLServerSocket
 import javax.net.ssl.SSLSocket
 
@@ -44,6 +37,7 @@ class FileTransferManager(
     private val scope: CoroutineScope,
     private val downloadsDir: File
 ) {
+    internal val resumeCache = ResumeCache(File(downloadsDir, "resume"))
     private val activeTransfers = ConcurrentHashMap<String, Job>()
     private val activeSockets = ConcurrentHashMap<String, Any>() // Socket or ServerSocket
 
@@ -64,30 +58,19 @@ class FileTransferManager(
         fileName: String,
         peer: DeviceConnection,
         packetType: String,
-        precomputedChecksum: String = "",
+        precomputedChecksum: String,
         onProgress: (TransferProgress) -> Unit
     ): Pair<Int, String> = withContext(Dispatchers.IO) {
         if (!peer.allows(packetType, true)) {
             sourceStream.close()
             error("Payload sending is disabled or the device disconnected")
         }
-        var checksum = precomputedChecksum
-        if (checksum.isEmpty() && sourceStream is FileInputStream) {
-            try {
-                val digest = MessageDigest.getInstance("SHA-256")
-                val buf = ByteArray(32768)
-                val channel = sourceStream.channel
-                val origPos = channel.position()
-                while (true) {
-                    val r = sourceStream.read(buf)
-                    if (r == -1) break
-                    digest.update(buf, 0, r)
-                }
-                channel.position(origPos)
-                checksum = digest.digest().joinToString("") { "%02x".format(it) }
-            } catch (e: Exception) {
-                Logger.w("FileTransferManager", "Could not precompute FileInputStream SHA-256: ${e.message}")
-            }
+        val checksum = precomputedChecksum
+        try {
+            VerifiedPayload.validate(totalBytes, checksum)
+        } catch (ex: IllegalArgumentException) {
+            sourceStream.close()
+            throw ex
         }
         var serverSocket: SSLServerSocket? = null
         var chosenPort = 0
@@ -117,29 +100,18 @@ class FileTransferManager(
                 clientSocket = serverSocket.accept() as SSLSocket
                 activeSockets[transferId] = clientSocket
 
-                val digest = MessageDigest.getInstance("SHA-256")
-                val digestOut = DigestOutputStream(BufferedOutputStream(clientSocket.outputStream, 32768), digest)
-
-                val buffer = ByteArray(32768)
-                var bytesSent = 0L
-
+                val offset = if (packetType == PacketType.FILE_SEND && peer.supportsResume) {
+                    clientSocket.soTimeout = 30000
+                    java.io.DataInputStream(clientSocket.inputStream).readLong()
+                } else 0L
                 sourceStream.use { input ->
-                    digestOut.use { output ->
-                        while (isActive) {
-                            val read = input.read(buffer)
-                            if (read == -1) break
-                            check(peer.allows(packetType, true)) { "Transfer access ended" }
-                            output.write(buffer, 0, read)
-                            bytesSent += read
-                            onProgress(TransferProgress(transferId, fileName, bytesSent, totalBytes))
-                        }
-                        output.flush()
+                    BufferedOutputStream(clientSocket.outputStream, 32768).use { output ->
+                        VerifiedPayload.copy(input, output, totalBytes, checksum,
+                            { isActive && peer.allows(packetType, true) },
+                            { onProgress(TransferProgress(transferId, fileName, it, totalBytes)) }, offset)
                     }
                 }
-
-                val finalHash = digest.digest().joinToString("") { "%02x".format(it) }
-                Logger.i("FileTransferManager", "Send complete for $transferId. SHA256: $finalHash")
-                onProgress(TransferProgress(transferId, fileName, bytesSent, totalBytes, isComplete = true))
+                onProgress(TransferProgress(transferId, fileName, totalBytes, totalBytes, isComplete = true))
             } catch (e: Exception) {
                 if (e !is CancellationException) {
                     Logger.e("FileTransferManager", "Send error for $transferId: ${e.message}", e)
@@ -184,65 +156,35 @@ class FileTransferManager(
         onComplete: (File?) -> Unit
     ) {
         val sanitizedName = File(fileName).name.replace("[^a-zA-Z0-9._-]".toRegex(), "_")
-        val destFile = File(downloadsDir, sanitizedName)
-        val partFile = File(downloadsDir, "$sanitizedName.part_${System.currentTimeMillis()}")
+        val destFile = File(downloadsDir, "${java.util.UUID.randomUUID()}-${sanitizedName.takeLast(160)}")
 
         val job = scope.launch(Dispatchers.IO) {
             var socket: SSLSocket? = null
-            var success = false
             try {
                 Logger.i("FileTransferManager", "Connecting to $host:$port to receive $sanitizedName ($expectedBytes bytes)")
+                require(port in Packet.FILE_PORT_MIN..Packet.FILE_PORT_MAX) { "Invalid payload port" }
+                VerifiedPayload.validate(expectedBytes, expectedChecksum)
+                val resume = packetType == PacketType.FILE_SEND && peer.supportsResume
+                val required = if (resume && expectedBytes <= ResumeCache.MAX_SIZE) expectedBytes * 2 else expectedBytes
+                check(required <= downloadsDir.usableSpace) { "Insufficient space for transfer" }
                 check(peer.allows(packetType, false)) { "Transfer access ended" }
                 socket = tlsSocketFactory.createClientSocket(host, port, peer.remoteFingerprint, timeoutMs = 15000)
                 activeSockets[transferId] = socket
 
-                val digest = MessageDigest.getInstance("SHA-256")
-                val digestIn = DigestInputStream(BufferedInputStream(socket.inputStream, 32768), digest)
-
-                var bytesRead = 0L
-                val buffer = ByteArray(32768)
-
-                FileOutputStream(partFile).use { fileOut ->
-                    digestIn.use { input ->
-                        while (isActive) {
-                            val read = input.read(buffer)
-                            if (read == -1) break
-                            check(peer.allows(packetType, false)) { "Transfer access ended" }
-                            fileOut.write(buffer, 0, read)
-                            bytesRead += read
-                            onProgress(TransferProgress(transferId, sanitizedName, bytesRead, expectedBytes))
-                        }
-                    }
+                BufferedInputStream(socket.inputStream, 32768).use { input ->
+                    val allowed = { isActive && peer.allows(packetType, false) }
+                    val progress = { n: Long -> onProgress(TransferProgress(transferId, sanitizedName, n, expectedBytes)) }
+                    socket.soTimeout = 120000
+                    if (resume) {
+                        resumeCache.receive(input, socket.outputStream, destFile, checkNotNull(peer.remoteDeviceId),
+                            checkNotNull(peer.remoteFingerprint), fileName, expectedBytes, expectedChecksum,
+                            allowed, { !isActive || peer.state.value is ConnectionState.Paired && !allowed() }, progress)
+                    } else VerifiedPayload.receive(input, destFile, expectedBytes, expectedChecksum, allowed, progress)
                 }
-
-                val calculatedChecksum = digest.digest().joinToString("") { "%02x".format(it) }
-
-                if (expectedChecksum.isNotEmpty() && !calculatedChecksum.equals(expectedChecksum, ignoreCase = true)) {
-                    Logger.e("FileTransferManager", "Checksum mismatch for $sanitizedName! Expected $expectedChecksum, got $calculatedChecksum")
-                    partFile.delete()
-                    onProgress(TransferProgress(transferId, sanitizedName, bytesRead, expectedBytes, error = "Checksum verification failed"))
-                    onComplete(null)
-                    return@launch
-                }
-
-                check(isActive && peer.allows(packetType, false)) { "Transfer access ended" }
-                // Rename temporary file to target name
-                if (destFile.exists()) {
-                    destFile.delete()
-                }
-                if (partFile.renameTo(destFile)) {
-                    success = true
-                    Logger.i("FileTransferManager", "File successfully received and verified: ${destFile.absolutePath}")
-                    onProgress(TransferProgress(transferId, sanitizedName, bytesRead, expectedBytes, isComplete = true))
-                    onComplete(destFile)
-                } else {
-                    partFile.delete()
-                    onProgress(TransferProgress(transferId, sanitizedName, bytesRead, expectedBytes, error = "Failed to rename partial file"))
-                    onComplete(null)
-                }
+                onProgress(TransferProgress(transferId, sanitizedName, expectedBytes, expectedBytes, isComplete = true))
+                onComplete(destFile)
             } catch (e: Exception) {
                 Logger.e("FileTransferManager", "Error receiving payload $transferId: ${e.message}", e)
-                partFile.delete()
                 onProgress(TransferProgress(transferId, sanitizedName, 0, expectedBytes, error = e.message))
                 onComplete(null)
             } finally {

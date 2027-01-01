@@ -59,6 +59,7 @@ namespace LinkDeck.Core.Protocol
                 deviceName,
                 deviceType,
                 protocolVersion = ProtocolVersion,
+                fileResume = 1,
                 tcpPort,
                 plugins
             };
@@ -161,6 +162,7 @@ namespace LinkDeck.Core.Protocol
         // Clipboard
         public const string ClipboardContent = "linkdeck.clipboard.content";
         public const string ClipboardRequest = "linkdeck.clipboard.request";
+        public const string ClipboardReceived = "linkdeck.clipboard.received";
         public const string ClipboardHistory = "linkdeck.clipboard.history";
 
         // Power

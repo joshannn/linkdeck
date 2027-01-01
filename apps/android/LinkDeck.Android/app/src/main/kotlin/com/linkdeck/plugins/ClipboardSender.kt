@@ -4,7 +4,12 @@ import com.linkdeck.protocol.Packet
 import com.linkdeck.protocol.PacketType
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import kotlinx.serialization.json.JsonPrimitive
 import java.util.WeakHashMap
+
+internal fun Packet.clipboardReceipt(): String? =
+    (body["receiptId"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+        ?.takeIf { it.length == 32 && it.all { c -> c in '0'..'9' || c in 'a'..'f' } }
 
 internal enum class ClipboardResult(val message: String) {
     QUEUED("Queued for this PC. Delivery is unconfirmed."),
@@ -62,6 +67,7 @@ internal class ClipboardSender<T : Any>(
         val packet = Packet(type = PacketType.CLIPBOARD_CONTENT, body = buildJsonObject {
             put("text", clip.text)
             put("isImage", false)
+            put("receiptId", java.util.UUID.randomUUID().toString().replace("-", ""))
         })
         if (packet.toJson().encodeToByteArray().size > Packet.MAX_PACKET_SIZE) return ClipboardResult.TOO_LARGE
         blocked()?.let { return it }
