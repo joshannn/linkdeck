@@ -11,7 +11,6 @@ import com.linkdeck.protocol.PacketType
 import com.linkdeck.util.Logger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonArray
@@ -69,8 +68,14 @@ class MediaPlugin(
     override val name: String = "media"
     override val packetTypePrefix: String = "linkdeck.media."
 
-    private val _pcMediaState = MutableStateFlow(PcMediaState())
-    val pcMediaState: StateFlow<PcMediaState> = _pcMediaState.asStateFlow()
+    private val _sessions = MutableStateFlow<Map<DeviceConnection, PcMediaState>>(emptyMap())
+    val sessions = _sessions.asStateFlow()
+
+    @Synchronized private fun publish(peer: DeviceConnection, state: PcMediaState) {
+        val active = connectionManager.activeConnections.value.values
+        if (peer !in active) return
+        _sessions.value = _sessions.value.filterKeys { it in active } + (peer to state)
+    }
 
     override suspend fun initialize() {
         Logger.d("MediaPlugin", "Media plugin initialized")
@@ -99,7 +104,7 @@ class MediaPlugin(
         com.linkdeck.service.LinkDeckNotificationListenerService.instance?.executePhoneMediaCommand(action, value)
     }
 
-    private fun parsePcMediaState(connection: DeviceConnection, packet: Packet) {
+    @Synchronized private fun parsePcMediaState(connection: DeviceConnection, packet: Packet) {
         try {
             val body = packet.body
             val title = body["title"]?.jsonPrimitive?.content ?: ""
@@ -145,11 +150,12 @@ class MediaPlugin(
                 }
             }
 
-            val currentArt = if (title == _pcMediaState.value.title && artist == _pcMediaState.value.artist) {
-                _pcMediaState.value.albumArtBitmap
-            } else null
+            val previous = _sessions.value[connection]
+            val currentArt = previous?.takeIf {
+                artAvailable && title == it.title && artist == it.artist && activePlayer == it.activePlayerId
+            }?.albumArtBitmap
 
-            _pcMediaState.value = PcMediaState(
+            publish(connection, PcMediaState(
                 title = title,
                 artist = artist,
                 album = album,
@@ -164,7 +170,7 @@ class MediaPlugin(
                 activePlayerId = activePlayer,
                 albumArtAvailable = artAvailable,
                 albumArtBitmap = currentArt
-            )
+            ))
 
             // If album art is available and we don't have it yet, request it
             if (artAvailable && currentArt == null && title.isNotEmpty()) {
@@ -182,6 +188,7 @@ class MediaPlugin(
     private fun receiveAlbumArt(connection: DeviceConnection, packet: Packet) {
         if (packet.payloadPort <= 0 || packet.payloadSize <= 0) return
 
+        val expected = _sessions.value[connection] ?: return
         val host = connection.socket.inetAddress.hostAddress ?: return
         val transferId = packet.body["transferId"]?.jsonPrimitive?.content ?: "art_${System.currentTimeMillis()}"
 
@@ -198,7 +205,13 @@ class MediaPlugin(
                 if (file != null && file.exists()) {
                     try {
                         val bitmap = BitmapFactory.decodeFile(file.absolutePath)
-                        _pcMediaState.value = _pcMediaState.value.copy(albumArtBitmap = bitmap)
+                        synchronized(this@MediaPlugin) {
+                            val current = _sessions.value[connection]
+                            if (current != null && current.activePlayerId == expected.activePlayerId &&
+                                current.title == expected.title && current.artist == expected.artist && current.albumArtAvailable) {
+                                publish(connection, current.copy(albumArtBitmap = bitmap))
+                            }
+                        }
                         file.delete()
                     } catch (e: Exception) {
                         Logger.w("MediaPlugin", "Failed to decode album art: ${e.message}")
@@ -253,6 +266,6 @@ class MediaPlugin(
     }
 
     override suspend fun shutdown() {
-        _pcMediaState.value = PcMediaState()
+        _sessions.value = emptyMap()
     }
 }

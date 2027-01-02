@@ -15,6 +15,7 @@ import android.service.notification.StatusBarNotification
 import androidx.core.app.NotificationCompat
 import com.linkdeck.plugins.MediaPlugin
 import com.linkdeck.plugins.NotificationMirrorPlugin
+import com.linkdeck.protocol.PacketType
 import com.linkdeck.util.AppPreferences
 import com.linkdeck.util.Logger
 import kotlinx.coroutines.CoroutineScope
@@ -35,7 +36,8 @@ class LinkDeckNotificationListenerService : NotificationListenerService() {
             private set
     }
 
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val pending = mutableMapOf<String, Any>()
     private var mediaSessionManager: MediaSessionManager? = null
     private var activeControllers: List<MediaController> = emptyList()
     private var observedController: MediaController? = null
@@ -63,7 +65,11 @@ class LinkDeckNotificationListenerService : NotificationListenerService() {
     }
 
     private fun detach() {
-        if (instance === this) instance = null
+        pending.clear()
+        if (instance === this) {
+            instance = null
+            notificationPlugin()?.clearSessions()
+        }
         runCatching { observedController?.unregisterCallback(controllerCallback) }
         runCatching { mediaSessionManager?.removeOnActiveSessionsChangedListener(sessionsChangedListener) }
         observedController = null
@@ -83,7 +89,7 @@ class LinkDeckNotificationListenerService : NotificationListenerService() {
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
-        if (sbn == null) return
+        if (sbn == null || instance !== this) return
 
         // Skip our own persistent service and media playback notifications
         if (sbn.packageName == packageName) return
@@ -95,6 +101,16 @@ class LinkDeckNotificationListenerService : NotificationListenerService() {
             return
         }
 
+        val notifId = sbn.key
+        pending.remove(notifId)
+        val plugin = notificationPlugin() ?: return
+        val peers = service.connectionManager.activeConnections.value.values.filter {
+            it.allows(PacketType.NOTIFICATION_POST, sending = true)
+        }
+        if (peers.isEmpty()) {
+            plugin.pruneSessions()
+            return
+        }
         val notification = sbn.notification ?: return
         val extras = notification.extras ?: return
 
@@ -103,7 +119,7 @@ class LinkDeckNotificationListenerService : NotificationListenerService() {
             ?: extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()
             ?: ""
 
-        if (title.isEmpty() && text.isEmpty()) return
+        if (title.isEmpty() && text.isEmpty()) return plugin.removeNotification(notifId)
 
         val pm = packageManager
         val appName = try {
@@ -114,40 +130,38 @@ class LinkDeckNotificationListenerService : NotificationListenerService() {
         }
 
         val hasReply = findReplyAction(notification) != null
-        val notifId = sbn.key
-
+        // Listener callbacks run on Main. Ignore a suspended lookup after a newer
+        // update, removal, or listener disconnect invalidates this generation.
+        val generation = Any()
+        pending[notifId] = generation
         serviceScope.launch {
             val isDnd = try {
                 AppPreferences(applicationContext).dndModeFlow.first()
             } catch (_: Exception) {
-                false
+                true
             }
-            if (isDnd) {
-                Logger.d("NotifListener", "Skipped notification mirror because Do Not Disturb is enabled")
-                return@launch
-            }
-
+            if (pending[notifId] !== generation) return@launch
+            pending.remove(notifId)
             if (instance !== this@LinkDeckNotificationListenerService || LinkDeckService.instance !== service) return@launch
-            val notifPlugin = service.pluginManager.getPlugin("notification") as? NotificationMirrorPlugin
-            if (notifPlugin == null) {
-                Logger.w("NotifListener", "Cannot mirror notification because the notification plugin is unavailable")
+            if (isDnd) {
+                plugin.removeNotification(notifId)
                 return@launch
             }
-            val connectedDevices = service.connectionManager.activeConnections.value.size
-            if (connectedDevices == 0) {
-                Logger.w("NotifListener", "Cannot mirror notification because no paired PC is connected")
-                return@launch
-            }
-            notifPlugin.mirrorNotification(notifId, appName, title, text, hasReply)
-            Logger.i("NotifListener", "Sent Android notification to $connectedDevices connected PC(s)")
+            plugin.mirrorNotification(peers, notifId, appName, title, text, hasReply)
         }
     }
 
+    private fun notificationPlugin() =
+        LinkDeckService.instance?.pluginManager?.getPlugin("notification") as? NotificationMirrorPlugin
+
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
-        // Handled if needed
+        if (sbn == null || sbn.packageName == packageName || instance !== this) return
+        pending.remove(sbn.key)
+        notificationPlugin()?.removeNotification(sbn.key)
     }
 
     internal fun replyToNotification(notifKey: String, replyText: String) {
+        if (pending.containsKey(notifKey)) return
         try {
             val activeNotifs = activeNotifications ?: return
             val sbn = activeNotifs.firstOrNull { it.key == notifKey } ?: return
@@ -168,6 +182,7 @@ class LinkDeckNotificationListenerService : NotificationListenerService() {
     }
 
     internal fun dismissNotification(notifKey: String) {
+        if (pending.containsKey(notifKey)) return
         try {
             cancelNotification(notifKey)
             Logger.i("NotifListener", "Cancelled mirrored notification")

@@ -7,7 +7,7 @@ $publishDir = Join-Path $PSScriptRoot "build-output-$buildId"
 $buildOutputRoot = Join-Path $env:TEMP "LinkDeckInstallerBuildOutput-$buildId"
 $scriptPath = Join-Path $PSScriptRoot 'LinkDeck.iss'
 $outputDir = Join-Path $repoRoot 'distribution\releases'
-$appVersion = '1.3.0'
+$appVersion = '1.10'
 $identityAppManifest = Join-Path $PSScriptRoot 'LinkDeck.App.manifest'
 
 $dotnet = $null
@@ -61,7 +61,7 @@ Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'sparse\AppxManifest.xml') -Dest
 
 Add-Type -AssemblyName System.Drawing
 $trayIconPath = Join-Path $repoRoot 'apps\windows\LinkDeck.PC\LinkDeck.App\Resources\linkdeck.ico'
-$trayIcon = [System.Drawing.Icon]::ExtractAssociatedIcon($trayIconPath)
+$trayIcon = [System.Drawing.Icon]::new($trayIconPath, 256, 256)
 try {
     foreach ($asset in @(@{ Name = 'Square44x44Logo.png'; Size = 44 }, @{ Name = 'Square150x150Logo.png'; Size = 150 }, @{ Name = 'StoreLogo.png'; Size = 50 })) {
         $bitmap = [System.Drawing.Bitmap]::new($asset.Size, $asset.Size)

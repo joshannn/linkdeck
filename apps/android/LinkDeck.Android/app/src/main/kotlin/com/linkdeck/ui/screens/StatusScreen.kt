@@ -48,7 +48,9 @@ fun StatusScreen(
     val statusPlugin = remember(service) { service?.pluginManager?.getPlugin("status") as? StatusPlugin }
     val volumePlugin = remember(service) { service?.pluginManager?.getPlugin("volume") as? VolumePlugin }
     val pcStatus by statusPlugin?.pcStatusFlow?.collectAsState() ?: remember { mutableStateOf(PcStatus()) }
-    val pcVolume by volumePlugin?.pcVolumeState?.collectAsState() ?: remember { mutableStateOf(PcVolumeState()) }
+    val peer = volumePlugin?.connections?.collectAsState()?.value?.get(deviceId)
+    val volumes = volumePlugin?.byPeer?.collectAsState()?.value
+    val pcVolume = peer?.let { volumes?.get(it) } ?: PcVolumeState()
 
     LaunchedEffect(deviceId) {
         while (true) {

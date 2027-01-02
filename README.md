@@ -38,8 +38,8 @@ To regenerate the branding assets after changing the source image, install Pillo
 
 ### Install the packaged applications
 
-1. Download and run [LinkDeck for Windows](https://github.com/joshannn/linkdeck/releases/download/v1.3.0/LinkDeck-Setup-1.3.0.exe).
-2. Download and install [LinkDeck for Android](https://github.com/joshannn/linkdeck/releases/download/v1.3.0/LinkDeck-Android-1.3.0.apk). The APK is signed with the LinkDeck debug key and uses package ID `com.linkdeck.debug`; version 1.3.0 uses version code 10 and updates the matching 1.2.0 APK in place.
+1. Download and run [LinkDeck for Windows](https://github.com/joshannn/linkdeck/releases/download/v1.10/LinkDeck-Setup-1.10.exe).
+2. Download and install [LinkDeck for Android](https://github.com/joshannn/linkdeck/releases/download/v1.10/LinkDeck-Android-1.10.apk). The APK is signed with the LinkDeck debug key and uses package ID `com.linkdeck.debug`. Version 1.10 uses version code 11 and updates the matching 1.3.0 APK in place.
 3. Allow LinkDeck through Windows Firewall for the trusted LAN. The LinkDeck rule covers TCP `17160–17260` and UDP `17160`.
 4. Start both apps, pair the devices using the confirmation shown on each, then select a feature from the Android device list.
 
@@ -62,9 +62,17 @@ From the repository root:
 powershell -ExecutionPolicy Bypass -File packaging\windows\build-installer.ps1
 ```
 
-The script publishes a self-contained Windows x64 app and writes `distribution/releases/LinkDeck-Setup-1.3.0.exe`. It also signs a sparse identity package using a local development certificate so Windows can offer notification-listener access. The optional installer task trusts the self-signed public certificate in the machine-wide Trusted Root store (with UAC); the private key remains in the Windows certificate store and must never be committed. The user must enable notification access from LinkDeck's tray menu and accept Windows' permission prompt. A public code-signing certificate is needed for friction-free production distribution.
+The script publishes a self-contained Windows x64 app and writes `distribution/releases/LinkDeck-Setup-1.10.exe`. It also signs a sparse identity package using a local development certificate so Windows can offer notification-listener access. The optional installer task trusts the self-signed public certificate in the machine-wide Trusted Root store (with UAC); the private key remains in the Windows certificate store and must never be committed. The user must enable notification access from LinkDeck's tray menu and accept Windows' permission prompt. A public code-signing certificate is needed for friction-free production distribution.
 
-## What's new in 1.3.0
+## What's new in 1.10
+
+- Screen sharing adapts JPEG quality to frame processing time and network writes. Both viewers skip superseded frames. Touch now accounts for changes to the displayed image size.
+- Android Home adapts to the available space. Control combines the keyboard and touchpad. The volume mixer opens directly from Home.
+- The Windows tray lets you choose among connected phones for media, messages and file sending. Each phone has its own playback state.
+
+See the [1.10 release notes](docs/RELEASE_NOTES_1.10.md) for installation and known limits.
+
+## Previous release 1.3.0
 
 - Windows shows one connection alert per phone across rapid reconnects. Open device privacy to check ping, last contact and retry status.
 - Each pairing has its own in-memory clipboard history for the last 30 texts within one hour. A text stays unconfirmed until the other device reports copying it. For images, use **Copy PNG to PC** on Android or **Send Clipboard to Phone** on Windows.
@@ -83,7 +91,7 @@ See [release notes](docs/RELEASE_NOTES_1.3.0.md) for migration details and verif
 
 ## Screen sharing
 
-Screen Share mirrors the PC's primary display to Android or the Android display to Windows. The Android PC viewer becomes immersive full-screen when the first frame arrives; Android Back exits and stops that session. It does not create a virtual extended desktop. Android requests system screen-capture consent for every phone-sharing session. Remote touch, text, and common keys require opt-in on both devices; controlling Android also requires enabling LinkDeck Remote Input in Accessibility settings and selecting LinkDeck Remote Keyboard for text input. See [Screen sharing setup](docs/SCREEN_SHARE.md).
+Screen Share mirrors the PC's primary display to Android or the Android display to Windows. The Android PC viewer becomes immersive full-screen when the first frame arrives; Android Back exits and stops that session. It does not create a virtual extended desktop. Android requests system screen-capture consent for every phone-sharing session. Both devices must allow remote control. Enable LinkDeck Remote Input in Android Accessibility for touch and drag. The local build supports typing from Android to Windows only. It also adds speaker selection and live Windows output switching during a share. See [Screen sharing setup](docs/SCREEN_SHARE.md).
 
 ## Phone notifications, calls, and messages
 

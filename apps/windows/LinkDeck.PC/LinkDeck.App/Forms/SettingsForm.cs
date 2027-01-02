@@ -13,7 +13,7 @@ using Microsoft.Win32;
 
 namespace LinkDeck.App.Forms
 {
-    public partial class SettingsForm : Form
+    public partial class SettingsForm : LinkDeckForm
     {
         private const string RunRegistryKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
         private const string AppRegistryName = "LinkDeck";
@@ -74,7 +74,13 @@ namespace LinkDeck.App.Forms
             var privacy = new Button { Text = "Privacy center", Enabled = false, UseVisualStyleBackColor = true };
             privacy.SetBounds(btnPing.Right + 10, btnPing.Top, btnPing.Width + 30, btnPing.Height);
             privacy.Click += (_, _) => EditSelectedDevice();
-            lvDevices.SelectedIndexChanged += (_, _) => privacy.Enabled = lvDevices.SelectedItems.Count == 1;
+            btnPing.Enabled = btnUnpair.Enabled = privacy.Enabled = false;
+            lvDevices.SelectedIndexChanged += (_, _) =>
+            {
+                privacy.Enabled = btnUnpair.Enabled = lvDevices.SelectedItems.Count == 1;
+                btnPing.Enabled = privacy.Enabled && lvDevices.SelectedItems[0].Tag is string id &&
+                    _connectionManager.GetActiveConnections().ContainsKey(id);
+            };
             tabDevices.Controls.Add(privacy);
             btnUnpair.Text = "Forget device";
             lvDevices.Columns.Add("Device Name", 140);
@@ -178,6 +184,8 @@ namespace LinkDeck.App.Forms
                 }
             }
         }
+
+        internal void ShowDevices() => tabControl.SelectedTab = tabDevices;
 
         private void LoadDevices()
         {

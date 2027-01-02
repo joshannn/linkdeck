@@ -3,7 +3,7 @@ using System.Windows.Forms;
 
 namespace LinkDeck.App.Forms;
 
-internal sealed class BrowserMediaSetupForm : Form
+internal sealed class BrowserMediaSetupForm : LinkDeckForm
 {
     public BrowserMediaSetupForm(string setupToken, string extensionFolder)
     {

@@ -29,7 +29,7 @@ import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Stop
-import androidx.compose.material.icons.filled.VolumeUp
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
@@ -83,8 +83,11 @@ fun MediaControlScreen(
     val mediaPlugin = remember(service) { service?.pluginManager?.getPlugin("media") as? MediaPlugin }
     val volumePlugin = remember(service) { service?.pluginManager?.getPlugin("volume") as? VolumePlugin }
 
-    val mediaState by mediaPlugin?.pcMediaState?.collectAsState() ?: remember { mutableStateOf(PcMediaState()) }
-    val volumeState by volumePlugin?.pcVolumeState?.collectAsState() ?: remember { mutableStateOf(PcVolumeState()) }
+    val peer = service?.connectionManager?.activeConnections?.collectAsState()?.value?.get(deviceId)
+    val sessions = mediaPlugin?.sessions?.collectAsState()?.value
+    val mediaState = peer?.let { sessions?.get(it) } ?: PcMediaState()
+    val volumes = volumePlugin?.byPeer?.collectAsState()?.value
+    val volumeState = peer?.let { volumes?.get(it) } ?: PcVolumeState()
 
     var showPlayerMenu by remember { mutableStateOf(false) }
     var showSpeedMenu by remember { mutableStateOf(false) }
@@ -108,9 +111,8 @@ fun MediaControlScreen(
         }
     }
 
-    LaunchedEffect(deviceId) {
+    LaunchedEffect(deviceId, peer) {
         mediaPlugin?.requestState(deviceId)
-        volumePlugin?.requestPcVolumeState(deviceId)
     }
 
     LaunchedEffect(mediaState.positionMs, mediaState.isPlaying) {
@@ -184,7 +186,7 @@ fun MediaControlScreen(
                         volumePlugin?.requestPcVolumeState(deviceId)
                         showVolumeMixer = true
                     }) {
-                        Icon(Icons.Default.VolumeUp, contentDescription = "Volume Mixer")
+                        Icon(Icons.AutoMirrored.Filled.VolumeUp, contentDescription = "Volume Mixer")
                     }
                 }
             )
@@ -300,7 +302,7 @@ fun MediaControlScreen(
 
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        text = "Tap: Play/Pause • Double-Tap L/R: Prev/Next • Swipe: Volume • Hold: Mute",
+                        text = "Double-tap sides to skip 10s · Swipe for volume · Hold to mute",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         textAlign = TextAlign.Center
@@ -382,6 +384,9 @@ fun MediaControlScreen(
                     Icon(Icons.Default.Stop, contentDescription = "Stop")
                 }
 
+                if (volumePlugin != null) {
+                    WindowsOutputPicker(volumePlugin, deviceId, Modifier.weight(1f).padding(horizontal = 6.dp))
+                }
                 Box {
                     OutlinedButton(onClick = { showSpeedMenu = true }) {
                         Icon(Icons.Default.Speed, null, Modifier.size(16.dp))
@@ -405,57 +410,54 @@ fun MediaControlScreen(
     }
 
     if (showVolumeMixer) {
-        AlertDialog(
-            onDismissRequest = { showVolumeMixer = false },
-            title = { Text("PC Volume Mixer") },
-            text = {
-                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
-                    Text("Master Volume", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-                    VolumeSlider(
-                        label = "Master",
-                        level = volumeState.masterLevel,
-                        isMuted = volumeState.masterMuted,
-                        onLevelChange = { volumePlugin?.setMasterVolume(deviceId, it) },
-                        onMuteToggle = {
-                            volumePlugin?.setMasterVolume(deviceId, volumeState.masterLevel, !volumeState.masterMuted)
-                        }
-                    )
+        PcVolumeMixer(volumePlugin, deviceId, volumeState) { showVolumeMixer = false }
+    }
+}
 
-                    HorizontalDivider(Modifier.padding(vertical = 8.dp))
-                    Text("Output Device", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-                    Spacer(Modifier.height(4.dp))
-                    if (volumeState.outputDevices.isEmpty()) {
-                        Text("No active output devices found", style = MaterialTheme.typography.bodySmall)
-                    } else {
-                        volumeState.outputDevices.forEach { out ->
-                            TextButton(
-                                onClick = { volumePlugin?.setOutputDevice(deviceId, out.deviceId) }
-                            ) {
-                                Text(if (out.isDefault) "● ${out.name}" else out.name)
-                            }
-                        }
+@Composable
+internal fun PcVolumeMixer(
+    volumePlugin: VolumePlugin?, deviceId: String, volumeState: PcVolumeState, onClose: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onClose,
+        title = { Text("PC Volume Mixer") },
+        text = {
+            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                Text("Master Volume", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                VolumeSlider(
+                    label = "Master",
+                    level = volumeState.masterLevel,
+                    isMuted = volumeState.masterMuted,
+                    onLevelChange = { volumePlugin?.setMasterVolume(deviceId, it) },
+                    onMuteToggle = {
+                        volumePlugin?.setMasterVolume(deviceId, volumeState.masterLevel, !volumeState.masterMuted)
                     }
+                )
 
-                    if (volumeState.appSessions.isNotEmpty()) {
-                        HorizontalDivider(Modifier.padding(vertical = 8.dp))
-                        Text("Applications", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-                        volumeState.appSessions.forEach { app ->
-                            Spacer(Modifier.height(4.dp))
-                            Text(app.name, style = MaterialTheme.typography.labelMedium)
-                            VolumeSlider(
-                                label = app.name,
-                                level = app.level,
-                                isMuted = app.muted,
-                                onLevelChange = { volumePlugin?.setAppVolume(deviceId, app.pid, it) },
-                                onMuteToggle = { volumePlugin?.setAppVolume(deviceId, app.pid, app.level, !app.muted) }
-                            )
-                        }
+                HorizontalDivider(Modifier.padding(vertical = 8.dp))
+                Text("Output Device", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.height(4.dp))
+                if (volumePlugin != null) WindowsOutputPicker(volumePlugin, deviceId)
+
+                if (volumeState.appSessions.isNotEmpty()) {
+                    HorizontalDivider(Modifier.padding(vertical = 8.dp))
+                    Text("Applications", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                    volumeState.appSessions.forEach { app ->
+                        Spacer(Modifier.height(4.dp))
+                        Text(app.name, style = MaterialTheme.typography.labelMedium)
+                        VolumeSlider(
+                            label = app.name,
+                            level = app.level,
+                            isMuted = app.muted,
+                            onLevelChange = { volumePlugin?.setAppVolume(deviceId, app.pid, it) },
+                            onMuteToggle = { volumePlugin?.setAppVolume(deviceId, app.pid, app.level, !app.muted) }
+                        )
                     }
                 }
-            },
-            confirmButton = {
-                Button(onClick = { showVolumeMixer = false }) { Text("Close") }
             }
-        )
-    }
+        },
+        confirmButton = {
+            Button(onClick = onClose) { Text("Close") }
+        }
+    )
 }

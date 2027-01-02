@@ -7,7 +7,7 @@ using LinkDeck.Core.Plugins;
 
 namespace LinkDeck.App.Forms;
 
-internal sealed class ClipboardHistoryForm : Form
+internal sealed class ClipboardHistoryForm : LinkDeckForm
 {
     private readonly System.Windows.Forms.Timer _refresh = new() { Interval = 1000 };
     private readonly ListBox _list = new() { Dock = DockStyle.Fill, IntegralHeight = false };

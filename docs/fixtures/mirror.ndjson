@@ -1,0 +1,5 @@
+{"id":1,"type":"linkdeck.screen.request","body":{"direction":"pc_to_phone","port":17251}}
+{"id":2,"type":"linkdeck.screen.request","body":{"direction":"pc_to_phone","port":17251,"audioPort":17252,"audioTicket":"0123456789abcdef0123456789abcdef"}}
+{"id":3,"type":"linkdeck.screen.accept","body":{"direction":"pc_to_phone","allowRemoteInput":false,"pointerSession":"abcdef0123456789abcdef0123456789","audio":true}}
+{"id":4,"type":"linkdeck.screen.input","body":{"action":"pointer","session":"abcdef0123456789abcdef0123456789","phase":"down","x":0.5,"y":0.25}}
+{"id":5,"type":"linkdeck.screen.input","body":{"action":"gesture","durationMs":600,"points":[{"x":0.2,"y":0.5},{"x":0.9,"y":0.5}]}}

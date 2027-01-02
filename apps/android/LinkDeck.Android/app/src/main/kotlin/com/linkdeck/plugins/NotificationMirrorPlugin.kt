@@ -9,7 +9,8 @@ import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import com.linkdeck.MainActivity
-import com.linkdeck.protocol.ConnectionManager
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import com.linkdeck.protocol.DeviceConnection
 import com.linkdeck.protocol.Packet
 import com.linkdeck.protocol.PacketType
@@ -24,8 +25,7 @@ import com.linkdeck.util.AppPreferences
  * Handles mirroring phone notifications to PC and processing remote dismiss/reply actions.
  */
 class NotificationMirrorPlugin(
-    private val context: Context,
-    private val connectionManager: ConnectionManager
+    private val context: Context
 ) : Plugin {
     override val name: String = "notification"
     override val packetTypePrefix: String = "linkdeck.notification."
@@ -34,7 +34,8 @@ class NotificationMirrorPlugin(
     var onDismissReceived: ((notifId: String) -> Unit)? = null
 
     private val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-    private val windowsNotificationIds = mutableMapOf<String, Int>()
+    private val routes = NotificationRoutes<DeviceConnection>()
+    private val inbound = Mutex()
 
     override suspend fun initialize() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -48,57 +49,68 @@ class NotificationMirrorPlugin(
     }
 
     override suspend fun handlePacket(connection: DeviceConnection, packet: Packet) {
-        when (packet.type) {
-            PacketType.NOTIFICATION_POST -> {
-                if (packet.body["source"]?.jsonPrimitive?.content != "windows") {
-                    Logger.w("NotificationMirrorPlugin", "Ignored notification packet without Windows source")
-                    return
+        // A dismissal must wait for any earlier post still reading DND preferences.
+        inbound.withLock {
+            if (!connection.allows(packet.type, sending = false)) return
+            val id = packet.body["id"]?.jsonPrimitive?.content ?: return
+            val tag = windowsAlertTag(connection.remoteDeviceId, connection.remoteFingerprint, id)
+            when (packet.type) {
+                PacketType.NOTIFICATION_POST -> {
+                    if (tag == null || packet.body["source"]?.jsonPrimitive?.content != "windows") return
+                    postWindowsNotification(
+                        connection, tag,
+                        packet.body["app"]?.jsonPrimitive?.content ?: "Windows",
+                        packet.body["title"]?.jsonPrimitive?.content ?: "",
+                        packet.body["text"]?.jsonPrimitive?.content ?: ""
+                    )
                 }
-                val id = packet.body["id"]?.jsonPrimitive?.content
-                if (id.isNullOrBlank()) {
-                    Logger.w("NotificationMirrorPlugin", "Ignored Windows notification without an ID")
-                    return
+                PacketType.NOTIFICATION_REPLY -> {
+                    if (!connection.allows(PacketType.NOTIFICATION_POST, sending = true)) return
+                    val key = routes.resolve(connection, id, reply = true) ?: return
+                    val text = packet.body["text"]?.jsonPrimitive?.content ?: return
+                    if (text.isNotBlank()) onReplyReceived?.invoke(key, text)
                 }
-                Logger.i("NotificationMirrorPlugin", "Received Windows notification packet")
-                postWindowsNotification(
-                    id,
-                    packet.body["app"]?.jsonPrimitive?.content ?: "Windows",
-                    packet.body["title"]?.jsonPrimitive?.content ?: "",
-                    packet.body["text"]?.jsonPrimitive?.content ?: ""
-                )
-            }
-            PacketType.NOTIFICATION_REPLY -> {
-                val notifId = packet.body["id"]?.jsonPrimitive?.content ?: return
-                val text = packet.body["text"]?.jsonPrimitive?.content ?: return
-                Logger.i("NotificationMirrorPlugin", "Received reply from PC for notification $notifId")
-                onReplyReceived?.invoke(notifId, text)
-            }
-            PacketType.NOTIFICATION_DISMISS -> {
-                val notifId = packet.body["id"]?.jsonPrimitive?.content ?: return
-                if (notifId.startsWith(WINDOWS_ID_PREFIX) || notifId.isNotEmpty() && notifId.all(Char::isDigit)) {
-                    val windowsId = if (notifId.startsWith(WINDOWS_ID_PREFIX)) notifId else "$WINDOWS_ID_PREFIX$notifId"
-                    cancelWindowsNotification(windowsId)
-                    return
+                PacketType.NOTIFICATION_DISMISS -> {
+                    if (tag != null) {
+                        notificationManager.cancel(tag, 0)
+                    } else if (connection.allows(PacketType.NOTIFICATION_POST, sending = true)) {
+                        val key = routes.resolve(connection, id, reply = false) ?: return
+                        onDismissReceived?.invoke(key)
+                    }
                 }
-                Logger.i("NotificationMirrorPlugin", "Received dismiss from PC for notification $notifId")
-                onDismissReceived?.invoke(notifId)
             }
         }
     }
 
-    fun mirrorNotification(id: String, appName: String, title: String, text: String, isRepliable: Boolean) {
-        val body = buildJsonObject {
-            put("id", id)
-            put("app", appName)
-            put("title", title)
-            put("text", text)
-            put("repliable", isRepliable)
-            put("iconAvailable", false)
+    fun mirrorNotification(peers: List<DeviceConnection>, key: String, appName: String,
+                           title: String, text: String, isRepliable: Boolean) {
+        for (peer in peers) {
+            routes.post(peer, key, isRepliable, ::dismiss) { id ->
+                val body = buildJsonObject {
+                    put("id", id)
+                    put("app", appName)
+                    put("title", title)
+                    put("text", text)
+                    put("repliable", isRepliable)
+                    put("iconAvailable", false)
+                }
+                peer.send(Packet(type = PacketType.NOTIFICATION_POST, body = body))
+            }
         }
-        connectionManager.broadcast(Packet(type = PacketType.NOTIFICATION_POST, body = body))
     }
 
-    private suspend fun postWindowsNotification(id: String, appName: String, title: String, text: String) {
+    fun removeNotification(key: String) = routes.remove(key, ::dismiss)
+
+    fun pruneSessions() = routes.prune { it.allows(PacketType.NOTIFICATION_POST, sending = true) }
+
+    fun clearSessions() = routes.prune { false }
+
+    private fun dismiss(peer: DeviceConnection, id: String) {
+        peer.send(Packet(type = PacketType.NOTIFICATION_DISMISS, body = buildJsonObject { put("id", id) }))
+    }
+
+    private suspend fun postWindowsNotification(connection: DeviceConnection, tag: String,
+                                                appName: String, title: String, text: String) {
         if (AppPreferences(context).dndModeFlow.first()) {
             Logger.i("NotificationMirrorPlugin", "Skipped Windows alert because Do Not Disturb is enabled")
             return
@@ -117,14 +129,13 @@ class NotificationMirrorPlugin(
             return
         }
 
-        val remoteId = "$WINDOWS_ID_PREFIX$id"
-        val localId = remoteId.hashCode()
+        if (!connection.allows(PacketType.NOTIFICATION_POST, sending = false)) return
         val openIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
         val pendingIntent = PendingIntent.getActivity(
             context,
-            localId,
+            0,
             openIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0)
         )
@@ -134,31 +145,26 @@ class NotificationMirrorPlugin(
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setContentIntent(pendingIntent)
+            .setOnlyAlertOnce(true)
             .setAutoCancel(true)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
             .build()
 
-        windowsNotificationIds[remoteId] = localId
         try {
-            notificationManager.notify(localId, notification)
+            notificationManager.notify(tag, 0, notification)
             Logger.i("NotificationMirrorPlugin", "Displayed Windows alert on Android")
         } catch (e: SecurityException) {
             Logger.e("NotificationMirrorPlugin", "Android denied permission to display a Windows alert", e)
         }
     }
 
-    private fun cancelWindowsNotification(remoteId: String) {
-        val localId = windowsNotificationIds.remove(remoteId) ?: remoteId.hashCode()
-        notificationManager.cancel(localId)
-    }
-
     override suspend fun shutdown() {
+        clearSessions()
         onReplyReceived = null
         onDismissReceived = null
     }
 
     private companion object {
         const val WINDOWS_CHANNEL_ID = "linkdeck_windows_notifications"
-        const val WINDOWS_ID_PREFIX = "windows:"
     }
 }

@@ -6,7 +6,6 @@ import com.linkdeck.protocol.Packet
 import com.linkdeck.protocol.PacketType
 import com.linkdeck.util.Logger
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
@@ -21,8 +20,8 @@ class MicPlugin(
     override val name: String = "mic"
     override val packetTypePrefix: String = "linkdeck.mic."
 
-    private val _isMicMutedFlow = MutableStateFlow(false)
-    val isMicMutedFlow: StateFlow<Boolean> = _isMicMutedFlow.asStateFlow()
+    private val _states = MutableStateFlow<Map<DeviceConnection, Boolean>>(emptyMap())
+    val states = _states.asStateFlow()
 
     override suspend fun initialize() {
         Logger.d("MicPlugin", "Mic plugin initialized")
@@ -31,16 +30,17 @@ class MicPlugin(
     override suspend fun handlePacket(connection: DeviceConnection, packet: Packet) {
         if (packet.type == PacketType.MIC_STATE) {
             val muted = packet.body["muted"]?.jsonPrimitive?.booleanOrNull ?: false
-            _isMicMutedFlow.value = muted
+            val connected = connectionManager.activeConnections.value.values
+            if (connection in connected) _states.value = _states.value.filterKeys { it in connected } + (connection to muted)
             Logger.i("MicPlugin", "PC microphone mute state updated: $muted")
         }
     }
 
-    fun togglePcMic(deviceId: String) {
-        connectionManager.send(deviceId, Packet(type = PacketType.MIC_TOGGLE, body = buildJsonObject { }))
+    fun togglePcMic(deviceId: String): Boolean {
+        return connectionManager.send(deviceId, Packet(type = PacketType.MIC_TOGGLE, body = buildJsonObject { }))
     }
 
     override suspend fun shutdown() {
-        _isMicMutedFlow.value = false
+        _states.value = emptyMap()
     }
 }

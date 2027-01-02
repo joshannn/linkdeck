@@ -9,7 +9,7 @@ using LinkDeck.Core.Protocol;
 namespace LinkDeck.App.Forms
 {
     /// <summary>On-demand viewer for call history and SMS stored on a paired Android phone.</summary>
-    public sealed class PhoneDataForm : Form
+    public sealed class PhoneDataForm : LinkDeckForm
     {
         private readonly PhonePlugin _phonePlugin;
         private readonly DeviceConnection _source;

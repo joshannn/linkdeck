@@ -118,11 +118,12 @@ namespace LinkDeck.Core.Protocol
 
         public IReadOnlyList<PairedDevice> GetAllPairedDevices() => _deviceStore.GetAll();
 
-        internal void SaveApprovedDevice(PairingRequest request)
+        internal void SaveApprovedDevice(PairingRequest request, bool trustedScreen = false)
         {
             _deviceStore.SaveDevice(new PairedDevice
             {
                 DeviceId = request.DeviceId,
+                TrustedScreen = trustedScreen,
                 DeviceName = request.DeviceName,
                 CertFingerprint = request.Fingerprint.Trim().ToLowerInvariant(),
                 EnabledPlugins = FeatureAccess.LegacyDefaults.ToList(),

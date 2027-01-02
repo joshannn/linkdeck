@@ -25,8 +25,10 @@ namespace LinkDeck.Core.Plugins
         private readonly ConnectionManager _connectionManager;
         private readonly System.Threading.Timer _stateBroadcastTimer;
 
-        public PhoneVolumeStreams? LastPhoneVolumeStreams { get; private set; }
-        public event Action<PhoneVolumeStreams>? PhoneVolumeChanged;
+        private readonly System.Runtime.CompilerServices.ConditionalWeakTable<DeviceConnection, PhoneVolumeStreams> _phoneStates = new();
+        public PhoneVolumeStreams? GetPhoneVolumeStreams(DeviceConnection peer) =>
+            _phoneStates.TryGetValue(peer, out var value) ? value : null;
+        public event Action<DeviceConnection, PhoneVolumeStreams>? PhoneVolumeChanged;
 
         public VolumePlugin(AudioManager audioManager, ConnectionManager connectionManager)
         {
@@ -54,7 +56,7 @@ namespace LinkDeck.Core.Plugins
                     break;
 
                 case PacketTypes.VolumeState:
-                    HandlePhoneVolumeState(packet);
+                    HandlePhoneVolumeState(connection, packet);
                     break;
             }
 
@@ -162,7 +164,7 @@ namespace LinkDeck.Core.Plugins
             }
         }
 
-        private void HandlePhoneVolumeState(Packet packet)
+        private void HandlePhoneVolumeState(DeviceConnection connection, Packet packet)
         {
             try
             {
@@ -174,8 +176,8 @@ namespace LinkDeck.Core.Plugins
                     string mode = sProp.TryGetProperty("ringerMode", out var rm) ? rm.GetString() ?? "normal" : "normal";
 
                     var streams = new PhoneVolumeStreams(media, ring, alarm, mode);
-                    LastPhoneVolumeStreams = streams;
-                    PhoneVolumeChanged?.Invoke(streams);
+                    _phoneStates.AddOrUpdate(connection, streams);
+                    PhoneVolumeChanged?.Invoke(connection, streams);
                 }
             }
             catch (Exception ex)

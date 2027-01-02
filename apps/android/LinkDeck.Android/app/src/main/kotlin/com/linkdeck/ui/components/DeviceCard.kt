@@ -29,6 +29,7 @@ fun DeviceCard(
     isConnected: Boolean,
     deviceType: String = "desktop",
     onClick: () -> Unit,
+    status: String,
     modifier: Modifier = Modifier
 ) {
     Card(
@@ -71,9 +72,9 @@ fun DeviceCard(
             }
 
             Text(
-                text = if (isConnected) "Connected" else "Discovered",
+                text = status,
                 style = MaterialTheme.typography.labelSmall,
-                color = if (isConnected) Color(0xFF43A047) else Color.Gray
+                color = if (isConnected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
     }

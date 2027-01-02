@@ -24,8 +24,10 @@ namespace LinkDeck.Core.Plugins
         private readonly FileTransferManager _fileTransferManager;
 
         // Tracks what is currently playing on the phone
-        public MediaStateSnapshot? LastPhoneMediaState { get; private set; }
-        public event Action<MediaStateSnapshot>? PhoneMediaStateChanged;
+        private readonly System.Runtime.CompilerServices.ConditionalWeakTable<DeviceConnection, MediaStateSnapshot> _phoneStates = new();
+        public MediaStateSnapshot? GetPhoneMediaState(DeviceConnection peer) =>
+            _phoneStates.TryGetValue(peer, out var value) ? value : null;
+        public event Action<DeviceConnection, MediaStateSnapshot>? PhoneMediaStateChanged;
 
         public MediaPlugin(
             MediaSessionManager mediaSessionManager,
@@ -61,7 +63,7 @@ namespace LinkDeck.Core.Plugins
 
                 case PacketTypes.MediaState:
                     // Received media state from the phone (phone media playing)
-                    HandlePhoneMediaState(packet);
+                    HandlePhoneMediaState(connection, packet);
                     break;
             }
         }
@@ -230,7 +232,7 @@ namespace LinkDeck.Core.Plugins
             });
         }
 
-        private void HandlePhoneMediaState(Packet packet)
+        private void HandlePhoneMediaState(DeviceConnection connection, Packet packet)
         {
             try
             {
@@ -260,8 +262,8 @@ namespace LinkDeck.Core.Plugins
                     AlbumArtAvailable: hasArt
                 );
 
-                LastPhoneMediaState = snapshot;
-                PhoneMediaStateChanged?.Invoke(snapshot);
+                _phoneStates.AddOrUpdate(connection, snapshot);
+                PhoneMediaStateChanged?.Invoke(connection, snapshot);
             }
             catch (Exception ex)
             {

@@ -13,6 +13,21 @@ namespace LinkDeck.Core.Plugins
     /// </summary>
     public class InputPlugin : IPlugin
     {
+        private readonly object _dragLock = new();
+        private DeviceConnection? _dragOwner;
+        private bool _rightDrag;
+
+        private void ReleaseDrag(DeviceConnection connection, string reason)
+        {
+            lock (_dragLock)
+            {
+                if (_dragOwner != connection) return;
+                connection.Disconnected -= ReleaseDrag;
+                _dragOwner = null;
+                InputSimulator.MouseUp(_rightDrag);
+            }
+        }
+
         public string Name => "input";
         public string PacketTypePrefix => "linkdeck.input.";
 
@@ -23,7 +38,7 @@ namespace LinkDeck.Core.Plugins
             switch (packet.Type)
             {
                 case PacketTypes.InputMouse:
-                    HandleMousePacket(packet);
+                    HandleMousePacket(connection, packet);
                     break;
 
                 case PacketTypes.InputKeyboard:
@@ -38,7 +53,7 @@ namespace LinkDeck.Core.Plugins
             return Task.CompletedTask;
         }
 
-        private void HandleMousePacket(Packet packet)
+        private void HandleMousePacket(DeviceConnection connection, Packet packet)
         {
             var body = packet.Body;
             if (!body.TryGetProperty("action", out var actionProp)) return;
@@ -67,12 +82,23 @@ namespace LinkDeck.Core.Plugins
 
                 case "mousedown":
                     bool right = body.TryGetProperty("right", out var rP) && rP.GetBoolean();
-                    InputSimulator.MouseDown(right);
+                    lock (_dragLock)
+                    {
+                        if (_dragOwner != null) return;
+                        _dragOwner = connection;
+                        _rightDrag = right;
+                        connection.Disconnected += ReleaseDrag;
+                        if (connection.Allows(PacketTypes.InputMouse, false)) InputSimulator.MouseDown(right);
+                        else
+                        {
+                            _dragOwner = null;
+                            connection.Disconnected -= ReleaseDrag;
+                        }
+                    }
                     break;
 
                 case "mouseup":
-                    bool rightUp = body.TryGetProperty("right", out var ruP) && ruP.GetBoolean();
-                    InputSimulator.MouseUp(rightUp);
+                    ReleaseDrag(connection, "released");
                     break;
             }
         }
@@ -85,6 +111,11 @@ namespace LinkDeck.Core.Plugins
 
             switch (action)
             {
+                case "place":
+                    if (body.TryGetProperty("side", out var side) && side.ValueKind == JsonValueKind.String)
+                        WindowPlacement.Place(side.GetString());
+                    break;
+
                 case "type":
                     string text = body.TryGetProperty("text", out var tP) ? tP.GetString() ?? "" : "";
                     InputSimulator.SendText(text);
@@ -134,6 +165,13 @@ namespace LinkDeck.Core.Plugins
             }
         }
 
-        public Task ShutdownAsync() => Task.CompletedTask;
+        public Task ShutdownAsync()
+        {
+            lock (_dragLock)
+            {
+                if (_dragOwner != null) ReleaseDrag(_dragOwner, "shutdown");
+            }
+            return Task.CompletedTask;
+        }
     }
 }

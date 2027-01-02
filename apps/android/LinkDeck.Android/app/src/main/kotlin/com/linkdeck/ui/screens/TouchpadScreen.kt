@@ -2,190 +2,145 @@ package com.linkdeck.ui.screens
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Keyboard
-import androidx.compose.material.icons.filled.PresentToAll
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
+import androidx.compose.material.icons.filled.Mouse
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.linkdeck.plugins.InputPlugin
-import com.linkdeck.service.LinkDeckService
-import kotlin.math.abs
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.channels.Channel
 import kotlin.math.roundToInt
 
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun TouchpadScreen(
-    service: LinkDeckService?,
-    deviceId: String,
-    onBack: () -> Unit,
-    onOpenKeyboard: () -> Unit,
-    onOpenPresentation: () -> Unit
-) {
-    val inputPlugin = remember(service) { service?.pluginManager?.getPlugin("input") as? InputPlugin }
-    var dragLocked by remember { mutableStateOf(false) }
-
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = { Text("Remote Touchpad") },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
-                    }
-                },
-                actions = {
-                    IconButton(onClick = onOpenKeyboard) {
-                        Icon(Icons.Default.Keyboard, contentDescription = "Keyboard")
-                    }
-                    IconButton(onClick = onOpenPresentation) {
-                        Icon(Icons.Default.PresentToAll, contentDescription = "Presentation")
-                    }
-                }
-            )
+// Keep fractional travel between frames. Coalesce motion so clicks and keys have room on the connection.
+private class PointerMotion(val input: InputPlugin, val deviceId: String) {
+    val updates = Channel<Unit>(Channel.CONFLATED)
+    var movement = Offset.Zero
+    var wheel = 0f
+    fun flush() {
+        val x = movement.x.roundToInt()
+        val y = movement.y.roundToInt()
+        if (x != 0 || y != 0) {
+            input.sendMouseMove(deviceId, x, y)
+            movement -= Offset(x.toFloat(), y.toFloat())
         }
-    ) { padding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding)
-                .padding(16.dp)
-        ) {
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f))
-                    .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(16.dp))
-                    .pointerInput(deviceId) {
-                        awaitPointerEventScope {
-                            var moved = false
-                            var maxPointers = 0
-                            var downTime = 0L
-                            var lastYAvg = 0f
+        val scroll = wheel.roundToInt()
+        if (scroll != 0) {
+            input.sendMouseScroll(deviceId, scroll)
+            wheel -= scroll
+        }
+    }
+}
 
-                            while (true) {
-                                val event = awaitPointerEvent()
-                                val pressedCount = event.changes.count { it.pressed }
-
-                                if (pressedCount > 0 && maxPointers == 0) {
-                                    moved = false
-                                    maxPointers = pressedCount
-                                    downTime = System.currentTimeMillis()
-                                    lastYAvg = event.changes.filter { it.pressed }.map { it.position.y }.average().toFloat()
-                                } else if (pressedCount > maxPointers) {
-                                    maxPointers = pressedCount
-                                }
-
-                                if (pressedCount == 1) {
-                                    val c = event.changes.firstOrNull { it.pressed }
-                                    if (c != null) {
-                                        val dx = c.position.x - c.previousPosition.x
-                                        val dy = c.position.y - c.previousPosition.y
-                                        if (abs(dx) > 1.5f || abs(dy) > 1.5f) {
-                                            moved = true
-                                            inputPlugin?.sendMouseMove(deviceId, (dx * 1.4f).roundToInt(), (dy * 1.4f).roundToInt())
-                                            c.consume()
-                                        }
-                                    }
-                                } else if (pressedCount >= 2) {
-                                    val yAvg = event.changes.filter { it.pressed }.map { it.position.y }.average().toFloat()
-                                    val deltaY = yAvg - lastYAvg
-                                    if (abs(deltaY) > 6f) {
-                                        moved = true
-                                        inputPlugin?.sendMouseScroll(deviceId, (-deltaY * 1.5f).roundToInt())
-                                        lastYAvg = yAvg
-                                    }
-                                    event.changes.forEach { it.consume() }
-                                }
-
-                                if (pressedCount == 0 && maxPointers > 0) {
-                                    val elapsed = System.currentTimeMillis() - downTime
-                                    if (!moved && elapsed < 260L) {
-                                        if (maxPointers >= 2) {
-                                            inputPlugin?.sendMouseClick(deviceId, isRightClick = true)
-                                        } else {
-                                            inputPlugin?.sendMouseClick(deviceId, isRightClick = false)
-                                        }
-                                    }
-                                    maxPointers = 0
-                                }
-                            }
-                        }
-                    },
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    text = "Move: 1 finger\nClick: Tap\nRight-Click: 2-finger tap\nScroll: 2-finger slide",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = TextAlign.Center
-                )
-            }
-
-            Spacer(Modifier.height(12.dp))
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                OutlinedButton(
-                    onClick = { inputPlugin?.sendMouseClick(deviceId, isRightClick = false) },
-                    modifier = Modifier.weight(1f).height(52.dp)
-                ) { Text("Left Click") }
-
-                Button(
-                    onClick = {
-                        dragLocked = !dragLocked
-                        if (dragLocked) {
-                            inputPlugin?.sendMouseDown(deviceId, isRight = false)
-                        } else {
-                            inputPlugin?.sendMouseUp(deviceId, isRight = false)
-                        }
-                    },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = if (dragLocked) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.secondary
-                    ),
-                    modifier = Modifier.height(52.dp)
-                ) {
-                    Text(if (dragLocked) "Release Drag" else "Drag")
+@Composable
+internal fun ControlPad(input: InputPlugin?, deviceId: String, enabled: Boolean, modifier: Modifier) {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val motion = remember(input, deviceId, enabled) {
+        if (input != null && enabled) PointerMotion(input, deviceId) else null
+    }
+    var dragging by remember(motion) { mutableStateOf(false) }
+    fun release() {
+        if (!dragging) return
+        motion?.flush()
+        input?.sendMouseUp(deviceId)
+        dragging = false
+    }
+    DisposableEffect(lifecycle, motion) {
+        val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_PAUSE) release() }
+        lifecycle.addObserver(observer)
+        onDispose {
+            lifecycle.removeObserver(observer)
+            release()
+        }
+    }
+    val gesture = Modifier.pointerInput(motion) {
+        if (motion == null) return@pointerInput
+        awaitEachGesture {
+            val first = awaitFirstDown(requireUnconsumed = false)
+            val slop = viewConfiguration.touchSlop
+            var scrolling = false
+            var moved = false
+            var total = Offset.Zero
+            var maxTravel = 0f
+            do {
+                val event = awaitPointerEvent()
+                val down = event.changes.filter { it.pressed }
+                if (down.isEmpty()) {
+                    motion.flush()
+                    if (!moved && !dragging && event.changes.first().uptimeMillis - first.uptimeMillis < 260L)
+                        motion.input.sendMouseClick(deviceId, scrolling)
+                    break
                 }
-
-                OutlinedButton(
-                    onClick = { inputPlugin?.sendMouseClick(deviceId, isRightClick = true) },
-                    modifier = Modifier.weight(1f).height(52.dp)
-                ) { Text("Right Click") }
+                if (down.size >= 2 && !scrolling) {
+                    scrolling = true
+                    total = Offset.Zero
+                    motion.flush()
+                }
+                // Never convert the remaining finger of a scroll into a pointer jump.
+                if (down.size == (if (scrolling) 2 else 1) && down.all { it.previousPressed }) {
+                    var delta = Offset.Zero
+                    for (finger in down) delta += finger.position - finger.previousPosition
+                    delta /= down.size.toFloat()
+                    total += delta
+                    maxTravel = maxOf(maxTravel, total.getDistance())
+                    if (moved || maxTravel >= slop || dragging) {
+                        val travel = if (moved) delta else total
+                        moved = true
+                        if (scrolling) motion.wheel -= travel.y * 1.5f
+                        else motion.movement += travel * 1.4f
+                        motion.updates.trySend(Unit)
+                    }
+                }
+                event.changes.forEach { it.consume() }
+            } while (true)
+        }
+    }
+    LaunchedEffect(motion) {
+        if (motion != null) for (update in motion.updates) {
+            motion.flush()
+            delay(24)
+        }
+    }
+    val colors = MaterialTheme.colorScheme
+    val shape = RoundedCornerShape(22.dp)
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Box(Modifier.fillMaxWidth().weight(1f).background(colors.surfaceVariant.copy(alpha = .45f), shape)
+            .border(1.dp, if (dragging) colors.primary else colors.outlineVariant, shape)
+            .semantics { contentDescription = "Touchpad. Tap to click, use two fingers to scroll or right click." }
+            .then(gesture), contentAlignment = Alignment.Center) {
+            if (dragging) Text("Dragging", color = colors.primary)
+            else Icon(Icons.Default.Mouse, null, tint = colors.onSurfaceVariant.copy(alpha = .45f))
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            fun click(right: Boolean) {
+                motion?.flush()
+                input?.sendMouseClick(deviceId, right)
             }
+            OutlinedButton({ click(false) }, Modifier.weight(1f).height(48.dp), enabled = enabled && !dragging,
+                contentPadding = PaddingValues(0.dp)) { Text("Left click") }
+            FilledTonalButton({
+                if (dragging) release() else {
+                    motion?.flush()
+                    dragging = input?.sendMouseDown(deviceId) == true
+                }
+            }, Modifier.weight(1f).height(48.dp), enabled = enabled, contentPadding = PaddingValues(0.dp)) {
+                Text(if (dragging) "Release" else "Drag")
+            }
+            OutlinedButton({ click(true) }, Modifier.weight(1f).height(48.dp), enabled = enabled && !dragging,
+                contentPadding = PaddingValues(0.dp)) { Text("Right click") }
         }
     }
 }

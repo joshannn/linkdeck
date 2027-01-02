@@ -8,7 +8,6 @@ import com.linkdeck.protocol.Packet
 import com.linkdeck.protocol.PacketType
 import com.linkdeck.util.Logger
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
@@ -42,8 +41,9 @@ class VolumePlugin(
 
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
 
-    private val _pcVolumeState = MutableStateFlow(PcVolumeState())
-    val pcVolumeState: StateFlow<PcVolumeState> = _pcVolumeState.asStateFlow()
+    private val _byPeer = MutableStateFlow<Map<DeviceConnection, PcVolumeState>>(emptyMap())
+    val byPeer = _byPeer.asStateFlow()
+    val connections get() = connectionManager.activeConnections
 
     override suspend fun initialize() {
         Logger.d("VolumePlugin", "Volume plugin initialized")
@@ -52,7 +52,7 @@ class VolumePlugin(
     override suspend fun handlePacket(connection: DeviceConnection, packet: Packet) {
         when (packet.type) {
             PacketType.VOLUME_STATE -> {
-                parsePcVolumeState(packet)
+                parsePcVolumeState(connection, packet)
             }
             PacketType.VOLUME_REQUEST -> {
                 sendPhoneVolumeState(connection)
@@ -63,12 +63,16 @@ class VolumePlugin(
         }
     }
 
-    private fun parsePcVolumeState(packet: Packet) {
+    @Synchronized private fun parsePcVolumeState(connection: DeviceConnection, packet: Packet) {
         try {
+            val id = connection.remoteDeviceId ?: return
+            val peers = connectionManager.activeConnections.value
+            if (peers[id] !== connection) return
+            val previous = _byPeer.value[connection] ?: PcVolumeState()
             val body = packet.body
 
-            var mLevel = _pcVolumeState.value.masterLevel
-            var mMuted = _pcVolumeState.value.masterMuted
+            var mLevel = previous.masterLevel
+            var mMuted = previous.masterMuted
             if (body.containsKey("master")) {
                 val master = body["master"]?.jsonObject
                 mLevel = master?.get("level")?.jsonPrimitive?.intOrNull ?: mLevel
@@ -100,13 +104,14 @@ class VolumePlugin(
 
             val micMuted = body["micMuted"]?.jsonPrimitive?.booleanOrNull ?: false
 
-            _pcVolumeState.value = PcVolumeState(
+            val updated = PcVolumeState(
                 masterLevel = mLevel,
                 masterMuted = mMuted,
                 appSessions = apps,
                 outputDevices = outputs,
                 micMuted = micMuted
             )
+            _byPeer.value = _byPeer.value.filterKeys { it in peers.values } + (connection to updated)
         } catch (e: Exception) {
             Logger.e("VolumePlugin", "Error parsing volume state: ${e.message}", e)
         }
@@ -208,11 +213,10 @@ class VolumePlugin(
             put("target", "output")
             put("deviceId", outputId)
         }
-        Logger.i("VolumePlugin", "Sending PC output switch payload: $body")
         connectionManager.send(deviceId, Packet(type = PacketType.VOLUME_SET, body = body))
     }
 
     override suspend fun shutdown() {
-        _pcVolumeState.value = PcVolumeState()
+        _byPeer.value = emptyMap()
     }
 }

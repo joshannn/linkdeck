@@ -1,5 +1,5 @@
 #define AppName "LinkDeck"
-#define AppVersion "1.3.0"
+#define AppVersion "1.10"
 #define AppPublisher "LinkDeck"
 #define AppURL "https://github.com/joshannn/linkdeck"
 #define AppExeName "LinkDeck.App.exe"
@@ -35,8 +35,8 @@ SolidCompression=yes
 CloseApplications=yes
 RestartApplications=no
 SetupLogging=yes
-VersionInfoVersion=1.3.0.0
-VersionInfoProductVersion=1.3.0.0
+VersionInfoVersion=1.10.0.0
+VersionInfoProductVersion=1.10.0.0
 VersionInfoDescription=LinkDeck Windows Installer
 VersionInfoProductName=LinkDeck
 
@@ -45,11 +45,12 @@ Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription:
 Name: "windowsnotifications"; Description: "Enable Windows alerts on Android (UAC trust for LinkDeck's self-signed publisher)"; GroupDescription: "Optional features:"; Flags: checkedonce
 
 [Files]
+Source: "{#RepoRoot}apps\windows\LinkDeck.PC\LinkDeck.App\Resources\linkdeck.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PublishDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"; WorkingDir: "{app}"
-Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"; IconFilename: "{app}\linkdeck.ico"; WorkingDir: "{app}"
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; IconFilename: "{app}\linkdeck.ico"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\{#AppExeName}"; Description: "Launch {#AppName}"; Flags: postinstall nowait skipifsilent

@@ -33,6 +33,9 @@ namespace LinkDeck.Core.Config
         [JsonPropertyName("connectionPaused")]
         public bool ConnectionPaused { get; init; }
 
+        public bool TrustedScreen { get; init; }
+        public bool TrustedAudio { get; init; }
+
         [JsonPropertyName("sendPlugins")]
         public List<string> SendPlugins { get; init; } = new();
     }
@@ -91,15 +94,22 @@ namespace LinkDeck.Core.Config
             DevicesChanged?.Invoke();
         }
 
-        public bool UpdatePermissions(PairedDevice original, string name, List<string> receive, List<string> send)
+        public bool UpdatePermissions(PairedDevice original, string name, List<string> receive, List<string> send,
+            bool trustedScreen = false, bool trustedAudio = false)
         {
             lock (_saveLock)
             {
                 if (!_devices.TryGetValue(original.DeviceId, out var current) ||
                     current.CertFingerprint != original.CertFingerprint ||
+                    current.TrustedScreen != original.TrustedScreen || current.TrustedAudio != original.TrustedAudio ||
                     !current.EnabledPlugins.SequenceEqual(original.EnabledPlugins) ||
                     !current.SendPlugins.SequenceEqual(original.SendPlugins)) return false;
-                var updated = current with { DeviceName = name, EnabledPlugins = receive.ToList(), SendPlugins = send.ToList() };
+                bool trust = trustedScreen && receive.Contains("screen") && send.Contains("screen");
+                var updated = current with
+                {
+                    DeviceName = name, EnabledPlugins = receive.ToList(), SendPlugins = send.ToList(),
+                    TrustedScreen = trust, TrustedAudio = trust && trustedAudio
+                };
                 Save(_devices.Values.Where(d => d.DeviceId != current.DeviceId).Append(updated));
                 _devices[current.DeviceId] = updated;
             }

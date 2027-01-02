@@ -10,22 +10,20 @@ import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.Image
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import com.linkdeck.plugins.MirrorGeometry
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.aspectRatio
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.PresentToAll
@@ -52,12 +50,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.ContentScale
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
@@ -79,19 +78,36 @@ fun ScreenShareScreen(service: LinkDeckService?, deviceId: String, onBack: () ->
     }
     val status by plugin.status.collectAsState()
     val message by plugin.statusMessage.collectAsState()
-    val frame by plugin.latestFrame.collectAsState()
+    // A new bitmap invalidates only the canvas. Rebuild input mapping on size changes.
+    val latest = plugin.latestFrame.collectAsState()
+    val frameSize by remember(latest) {
+        derivedStateOf { latest.value?.let { IntSize(it.bitmap.width, it.bitmap.height) } }
+    }
     val localInputAllowed by plugin.localInputAllowed.collectAsState()
+    val frameRate by plugin.frameRate.collectAsState()
+    val peerControl by plugin.peerControl.collectAsState()
+    val audioState by plugin.audioState.collectAsState()
+    var includeSound by remember(deviceId) { mutableStateOf(false) }
+    var phoneSound by remember(deviceId) { mutableStateOf(false) }
+    var soundDenied by remember(deviceId) { mutableStateOf(false) }
+    var showTools by remember(status) { mutableStateOf(false) }
     var textToSend by remember { mutableStateOf("") }
     var showPermissionHelp by remember { mutableStateOf(false) }
 
     val captureLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         val data = result.data
         if (result.resultCode == Activity.RESULT_OK && data != null) {
-            plugin.startPhoneScreen(deviceId, result.resultCode, data)
+            plugin.startPhoneScreen(deviceId, result.resultCode, data, phoneSound)
+            phoneSound = false
         }
     }
 
-    val viewingFullScreen = status == ScreenShareStatus.VIEWING_PC && frame != null
+    val soundPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        phoneSound = granted
+        soundDenied = !granted
+    }
+
+    val viewingFullScreen = status == ScreenShareStatus.VIEWING_PC && frameSize != null
     val activity = context as? Activity
     DisposableEffect(activity, viewingFullScreen) {
         val window = activity?.window
@@ -138,18 +154,94 @@ fun ScreenShareScreen(service: LinkDeckService?, deviceId: String, onBack: () ->
     }
 
     if (viewingFullScreen) {
-        Box(
-            modifier = Modifier.fillMaxSize().background(Color.Black),
-            contentAlignment = Alignment.Center
-        ) {
-            Image(
-                bitmap = frame!!.bitmap.asImageBitmap(),
+        val dimensions = checkNotNull(frameSize)
+        Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
+            Canvas(
                 contentDescription = "Remote PC screen",
-                contentScale = ContentScale.Fit,
-                modifier = Modifier.fillMaxSize()
+                modifier = Modifier.fillMaxSize().pointerInput(plugin, deviceId, localInputAllowed, peerControl, dimensions.width, dimensions.height) {
+                    if (!localInputAllowed || !peerControl) return@pointerInput
+                    fun map(p: Offset, dragging: Boolean) = MirrorGeometry.normalize(
+                        p.x, p.y, size.width, size.height, dimensions.width, dimensions.height, dragging)
+                    awaitEachGesture {
+                        val down = awaitFirstDown()
+                        val first = map(down.position, false) ?: return@awaitEachGesture
+                        down.consume()
+                        val streaming = plugin.beginPointer(first, dimensions.width, dimensions.height)
+                        val viewport = size
+                        val slop = viewConfiguration.touchSlop * .5f
+                        var dragging = false
+                        val points = mutableListOf(first)
+                        var finished = false
+                        try {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                if (event.changes.size != 1 || size != viewport) break
+                                val change = event.changes.first()
+                                if (change.id != down.id || change.isConsumed) break
+                                if ((change.position - down.position).getDistance() > slop) dragging = true
+                                val point = if (dragging) map(change.position, true) ?: break else first
+                                change.consume()
+                                if (!streaming && point != points.last()) {
+                                    if (points.size >= 512) {
+                                        val sampled = MirrorGeometry.sample(points)
+                                        points.clear()
+                                        points.addAll(sampled)
+                                    }
+                                    points.add(point)
+                                }
+                                if (!change.pressed) {
+                                    if (streaming) plugin.endPointer(point) else plugin.sendGesture(points)
+                                    finished = true
+                                    break
+                                }
+                                if (streaming) plugin.movePointer(point)
+                            }
+                        } finally { if (streaming && !finished) plugin.endPointer(null) }
+                    }
+                }
+            ) {
+                val bitmap = latest.value?.bitmap ?: return@Canvas
+                val bounds = MirrorGeometry.fit(size.width.toInt(), size.height.toInt(), bitmap.width, bitmap.height)
+                    ?: return@Canvas
+                drawImage(bitmap.asImageBitmap(), dstOffset = IntOffset(bounds.left, bounds.top),
+                    dstSize = IntSize(bounds.width, bounds.height))
+            }
+            Button(onClick = { showTools = true }, modifier = Modifier.align(Alignment.TopEnd).padding(12.dp)) {
+                Text(if (localInputAllowed) "Touch on" else "Controls")
+            }
+        }
+        if (showTools) {
+            AlertDialog(
+                onDismissRequest = { showTools = false },
+                title = { Text("PC screen") },
+                text = {
+                    Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("${dimensions.width} × ${dimensions.height} · $frameRate decoded fps")
+                        ShareAudioControls(service, deviceId, false, audioState)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("Touch and keyboard", Modifier.weight(1f))
+                            Switch(localInputAllowed, plugin::setLocalRemoteInputAllowed, enabled = peerControl)
+                        }
+                        if (!peerControl) Text("Allow phone control on the Windows sharing bar first.")
+                        else if (message.startsWith("Enable Input")) Text(message)
+                        if (localInputAllowed && peerControl) {
+                            OutlinedTextField(value = textToSend, onValueChange = { textToSend = it },
+                                label = { Text("Send text to PC") }, maxLines = 3)
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Button(onClick = { plugin.sendText(textToSend); textToSend = "" },
+                                    enabled = textToSend.isNotBlank()) { Text("Send") }
+                                TextButton(onClick = { plugin.sendKey("enter") }) { Text("Enter") }
+                                TextButton(onClick = { plugin.sendKey("escape") }) { Text("Esc") }
+                            }
+                        }
+                    }
+                },
+                confirmButton = { Button(onClick = { showTools = false }) { Text("Done") } },
+                dismissButton = { TextButton(onClick = { plugin.stopShare() }) { Text("Stop sharing") } }
             )
         }
-    } else {
+        return
+    }
 
     Scaffold(
         topBar = {
@@ -164,7 +256,7 @@ fun ScreenShareScreen(service: LinkDeckService?, deviceId: String, onBack: () ->
         }
     ) { padding ->
         Column(
-            modifier = Modifier.fillMaxSize().padding(padding).padding(16.dp),
+            modifier = Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState()).padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Card(Modifier.fillMaxWidth()) {
@@ -185,18 +277,49 @@ fun ScreenShareScreen(service: LinkDeckService?, deviceId: String, onBack: () ->
                 }
             }
 
+            if (status == ScreenShareStatus.IDLE || status == ScreenShareStatus.ERROR) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Play PC sound on this phone")
+                        Text("Includes apps on the Windows output. Select speakers in Controls during the share.", style = MaterialTheme.typography.bodySmall)
+                    }
+                    Switch(includeSound, { includeSound = it })
+                }
+                if (Build.VERSION.SDK_INT >= 29) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Play phone sound on PC")
+                            Text(if (soundDenied) "Recording permission denied. You can still share video."
+                                else "Share supported app sound. Android requires recording permission. Your microphone stays off.",
+                                style = MaterialTheme.typography.bodySmall)
+                        }
+                        Switch(phoneSound, { enabled ->
+                            val permission = android.Manifest.permission.RECORD_AUDIO
+                            if (enabled && context.checkSelfPermission(permission) != android.content.pm.PackageManager.PERMISSION_GRANTED)
+                                soundPermission.launch(permission)
+                            else {
+                                phoneSound = enabled
+                                soundDenied = false
+                            }
+                        })
+                    }
+                }
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 Button(
                     modifier = Modifier.weight(1f),
                     enabled = status == ScreenShareStatus.IDLE || status == ScreenShareStatus.ERROR,
-                    onClick = { plugin.requestPcScreen(deviceId) }
+                    onClick = { plugin.requestPcScreen(deviceId, includeSound) }
                 ) { Text("View PC screen") }
                 OutlinedButton(
                     modifier = Modifier.weight(1f),
                     enabled = status == ScreenShareStatus.IDLE || status == ScreenShareStatus.ERROR,
                     onClick = {
                         val manager = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-                        captureLauncher.launch(manager.createScreenCaptureIntent())
+                        val intent = if (Build.VERSION.SDK_INT >= 34) {
+                            manager.createScreenCaptureIntent(android.media.projection.MediaProjectionConfig.createConfigForDefaultDisplay())
+                        } else manager.createScreenCaptureIntent()
+                        captureLauncher.launch(intent)
                     }
                 ) { Text("Share this phone") }
             }
@@ -207,101 +330,22 @@ fun ScreenShareScreen(service: LinkDeckService?, deviceId: String, onBack: () ->
                 }
             }
 
-            if (frame != null) {
-                val currentFrame = frame!!
-                BoxWithConstraints(
-                    modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp)
-                        .aspectRatio(currentFrame.bitmap.width.toFloat() / currentFrame.bitmap.height)
-                        .clip(RoundedCornerShape(12.dp))
-                ) {
-                    val boxWidth = constraints.maxWidth.toFloat()
-                    val boxHeight = constraints.maxHeight.toFloat()
-                    val aspect = currentFrame.bitmap.width.toFloat() / currentFrame.bitmap.height
-                    val renderedWidth = minOf(boxWidth, boxHeight * aspect)
-                    val renderedHeight = renderedWidth / aspect
-                    val left = (boxWidth - renderedWidth) / 2f
-                    val top = (boxHeight - renderedHeight) / 2f
-                    Image(
-                        bitmap = currentFrame.bitmap.asImageBitmap(),
-                        contentDescription = "Remote device screen",
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier.fillMaxSize().pointerInput(plugin, deviceId, localInputAllowed) {
-                            if (localInputAllowed) {
-                                awaitEachGesture {
-                                    val down = awaitFirstDown(requireUnconsumed = false)
-                                    val points = mutableListOf(normalize(down.position, left, top, renderedWidth, renderedHeight))
-                                    var pressed = true
-                                    while (pressed) {
-                                        val event = awaitPointerEvent()
-                                        val change = event.changes.firstOrNull() ?: break
-                                        points.add(normalize(change.position, left, top, renderedWidth, renderedHeight))
-                                        pressed = change.pressed
-                                        change.consume()
-                                    }
-                                    plugin.sendGesture(points)
-                                }
-                            }
-                        }
-                    )
-                }
-            } else {
-                Card(Modifier.fillMaxWidth().height(150.dp)) {
-                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Text("The remote screen will appear here after the other device approves.")
-                    }
-                }
-            }
-
-            if (status == ScreenShareStatus.VIEWING_PC || status == ScreenShareStatus.SHARING_PHONE) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Column(Modifier.weight(1f).padding(end = 12.dp)) {
-                        Text(
-                            if (status == ScreenShareStatus.VIEWING_PC) "Allow this phone to control the PC" else "Allow the PC to control this phone",
-                            style = MaterialTheme.typography.bodyMedium
-                        )
-                        Text("The other side must also enable remote input.", style = MaterialTheme.typography.bodySmall)
-                    }
-                    Switch(checked = localInputAllowed, onCheckedChange = plugin::setLocalRemoteInputAllowed)
-                }
-
-                OutlinedTextField(
-                    value = textToSend,
-                    onValueChange = { textToSend = it },
-                    modifier = Modifier.fillMaxWidth(),
-                    label = { Text("Text to send to the remote device") },
-                    enabled = localInputAllowed,
-                    minLines = 1,
-                    maxLines = 3
-                )
-                Button(
-                    onClick = { plugin.sendText(textToSend); textToSend = "" },
-                    enabled = localInputAllowed && textToSend.isNotBlank(),
-                    modifier = Modifier.fillMaxWidth()
-                ) { Text("Send text") }
-
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                    listOf("Enter", "Tab", "Backspace", "Esc", "←", "→").forEach { label ->
-                        OutlinedButton(
-                            onClick = { plugin.sendKey(label.toRemoteKey()) },
-                            enabled = localInputAllowed,
-                            modifier = Modifier.weight(1f),
-                            contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 4.dp, vertical = 8.dp)
-                        ) { Text(label, maxLines = 1, style = MaterialTheme.typography.labelSmall) }
-                    }
-                }
-            }
-
             if (status == ScreenShareStatus.SHARING_PHONE) {
+                ShareAudioControls(service, deviceId, true, audioState)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f).padding(end = 12.dp)) {
+                        Text("Allow PC touch and drag")
+                        Text(if (peerControl) "PC control is enabled in the viewer." else "Enable control in the Windows viewer too.",
+                            style = MaterialTheme.typography.bodySmall)
+                    }
+                    Switch(localInputAllowed, plugin::setLocalRemoteInputAllowed)
+                }
+
                 OutlinedButton(onClick = { showPermissionHelp = true }, modifier = Modifier.fillMaxWidth()) {
-                    Text("Set up touch and keyboard control")
+                    Text("Set up touch control")
                 }
             }
         }
-    }
     }
 
     if (showPermissionHelp) {
@@ -309,7 +353,7 @@ fun ScreenShareScreen(service: LinkDeckService?, deviceId: String, onBack: () ->
             onDismissRequest = { showPermissionHelp = false },
             title = { Text("Enable remote input") },
             text = {
-                Text("For Windows to control this phone, enable LinkDeck Remote Input in Accessibility and select LinkDeck Remote Keyboard in system keyboard settings. You can disable either permission at any time.")
+                Text("Enable LinkDeck Remote Input in Accessibility to tap and drag from Windows during an approved share.")
             },
             confirmButton = {
                 TextButton(onClick = {
@@ -318,21 +362,8 @@ fun ScreenShareScreen(service: LinkDeckService?, deviceId: String, onBack: () ->
                 }) { Text("Accessibility settings") }
             },
             dismissButton = {
-                TextButton(onClick = {
-                    showPermissionHelp = false
-                    context.startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
-                }) { Text("Keyboard settings") }
+                TextButton(onClick = { showPermissionHelp = false }) { Text("Cancel") }
             }
         )
     }
-}
-
-private fun normalize(position: Offset, left: Float, top: Float, width: Float, height: Float): Pair<Float, Float> =
-    ((position.x - left) / width).coerceIn(0f, 1f) to ((position.y - top) / height).coerceIn(0f, 1f)
-
-private fun String.toRemoteKey(): String = when (this) {
-    "Esc" -> "escape"
-    "←" -> "left"
-    "→" -> "right"
-    else -> lowercase()
 }

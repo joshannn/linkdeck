@@ -271,7 +271,7 @@ namespace LinkDeck.Core.Protocol
             lock (_consent) return _consent.IsCurrent(request);
         }
 
-        public bool AcceptPairing(PairingRequest request)
+        public bool AcceptPairing(PairingRequest request, bool trustedScreen = false)
         {
             if (request.Peer is not DeviceConnection conn) return false;
             lock (_consent)
@@ -281,7 +281,7 @@ namespace LinkDeck.Core.Protocol
                     return false;
 
                 _pendingConnections.Remove(conn);
-                try { _pairingManager.SaveApprovedDevice(request); }
+                try { _pairingManager.SaveApprovedDevice(request, trustedScreen); }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
                     conn.Close("Could not persist approval");

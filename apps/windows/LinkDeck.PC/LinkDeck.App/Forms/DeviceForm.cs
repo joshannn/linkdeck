@@ -8,7 +8,7 @@ using LinkDeck.Core.Protocol;
 
 namespace LinkDeck.App.Forms
 {
-    public partial class DeviceForm : Form
+    public partial class DeviceForm : LinkDeckForm
     {
         private readonly DeviceStore _store;
         private readonly ConnectionManager _connections;
@@ -26,6 +26,14 @@ namespace LinkDeck.App.Forms
             _connections = connections;
             _discovery = discovery;
             _settings = settings;
+            trustScreen.Checked = device.TrustedScreen;
+            trustAudio.Enabled = trustScreen.Checked;
+            trustAudio.Checked = device.TrustedAudio;
+            trustScreen.CheckedChanged += (_, _) =>
+            {
+                trustAudio.Enabled = trustScreen.Checked;
+                if (!trustScreen.Checked) trustAudio.Checked = false;
+            };
             txtName.Text = device.DeviceName;
             txtId.Text = device.DeviceId;
             txtFingerprint.Text = device.CertFingerprint;
@@ -120,7 +128,7 @@ namespace LinkDeck.App.Forms
             List<string> Checked(int column) => permissions.Rows.Cast<DataGridViewRow>()
                 .Where(row => row.Cells[column].Value is true).Select(row => (string)row.Tag!).ToList();
             if (TryChange(this, () => _store.UpdatePermissions(_device, revokeAll ? _device.DeviceName : txtName.Text.Trim(),
-                revokeAll ? [] : Checked(2), revokeAll ? [] : Checked(3))))
+                revokeAll ? [] : Checked(2), revokeAll ? [] : Checked(3), trustScreen.Checked, trustAudio.Checked)))
                 DialogResult = DialogResult.OK;
         }
 

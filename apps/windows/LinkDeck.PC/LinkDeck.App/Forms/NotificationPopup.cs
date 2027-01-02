@@ -6,7 +6,7 @@ using LinkDeck.Core.Protocol;
 
 namespace LinkDeck.App.Forms
 {
-    public partial class NotificationPopup : Form
+    public partial class NotificationPopup : LinkDeckForm
     {
         private readonly PhonePlugin _phonePlugin;
         private readonly DeviceConnection _source;

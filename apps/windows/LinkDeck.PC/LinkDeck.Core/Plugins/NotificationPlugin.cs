@@ -32,9 +32,8 @@ namespace LinkDeck.Core.Plugins
         public string PacketTypePrefix => "linkdeck.notification.";
 
         private readonly ConnectionManager _connectionManager;
-        private readonly ConcurrentDictionary<string, MirroredNotification> _activeNotifications = new();
+        private readonly NotificationRoutes<DeviceConnection> _routes = new();
         private readonly ConcurrentDictionary<string, bool> _blockedApps = new(StringComparer.OrdinalIgnoreCase);
-        private readonly ConcurrentDictionary<string, string> _notificationDeviceMap = new(); // notifId -> deviceId
         private UserNotificationListener? _windowsListener;
         private bool _windowsListenerSubscribed;
 
@@ -52,6 +51,8 @@ namespace LinkDeck.Core.Plugins
         {
             try
             {
+                _connectionManager.DeviceConnected += PruneDisconnected;
+                _connectionManager.DeviceDisconnected += RemoveDisconnected;
                 ToastNotificationManagerCompat.OnActivated += OnToastActivated;
                 _windowsListener = UserNotificationListener.Current;
                 if (_windowsListener.GetAccessStatus() == UserNotificationListenerAccessStatus.Allowed)
@@ -178,7 +179,8 @@ namespace LinkDeck.Core.Plugins
                     break;
 
                 case PacketTypes.NotificationDismiss:
-                    HandleRemoteDismiss(packet);
+                    if (packet.Body.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.String)
+                        lock (_routes) _routes.Dismiss(connection, id.GetString()!, RemoveToast);
                     break;
             }
 
@@ -194,7 +196,8 @@ namespace LinkDeck.Core.Plugins
             }
 
             var body = packet.Body;
-            string id = body.TryGetProperty("id", out var idP) ? idP.GetString() ?? Guid.NewGuid().ToString() : Guid.NewGuid().ToString();
+            if (!body.TryGetProperty("id", out var idP) || idP.ValueKind != JsonValueKind.String ||
+                idP.GetString() is not { Length: > 0 and <= 1024 } id) return;
             string app = body.TryGetProperty("app", out var aP) ? aP.GetString() ?? "Phone" : "Phone";
             string title = body.TryGetProperty("title", out var tP) ? tP.GetString() ?? "" : "";
             string text = body.TryGetProperty("text", out var txP) ? txP.GetString() ?? "" : "";
@@ -207,25 +210,41 @@ namespace LinkDeck.Core.Plugins
             }
 
             var notif = new MirroredNotification(id, app, title, text, repliable, DateTime.Now);
-            _activeNotifications[id] = notif;
-            if (connection.RemoteDeviceId != null)
+            lock (_routes)
             {
-                _notificationDeviceMap[id] = connection.RemoteDeviceId;
+                if (!connection.Allows(PacketTypes.NotificationPost, false)) return;
+                var route = _routes.Post(connection, notif, RemoveToast);
+                if (route == null) return;
+                ShowWindowsToast(route);
             }
-
             NotificationPosted?.Invoke(notif);
-            FileLogger.Info("NotificationPlugin", "Received notification from a paired phone");
-            ShowWindowsToast(notif);
         }
 
-        private void ShowWindowsToast(MirroredNotification notif)
+        private void PruneDisconnected(DeviceConnection _)
         {
+            lock (_routes) _routes.Prune(peer => peer.Allows(PacketTypes.NotificationPost, false), RemoveToast);
+        }
+
+        private void RemoveDisconnected(DeviceConnection peer, string reason)
+        {
+            lock (_routes) _routes.Prune(owner => owner != peer, RemoveToast);
+        }
+
+        private void RemoveToast(string tag)
+        {
+            try { ToastNotificationManagerCompat.History.Remove(tag, "LinkDeckPhone"); }
+            catch (Exception) { FileLogger.Debug("NotificationPlugin", "Could not remove mirrored toast"); }
+            NotificationDismissed?.Invoke(tag);
+        }
+
+        private void ShowWindowsToast(NotificationRoutes<DeviceConnection>.Entry route)
+        {
+            var notif = route.Notification;
             try
             {
                 var builder = new ToastContentBuilder()
                     .AddText($"{notif.AppName}: {notif.Title}")
-                    .AddText(notif.Text)
-                    .AddArgument("notifId", notif.Id);
+                    .AddText(notif.Text);
 
                 if (notif.IsRepliable)
                 {
@@ -234,21 +253,25 @@ namespace LinkDeck.Core.Plugins
                                .SetContent("Reply")
                                .SetTextBoxId("replyText")
                                .AddArgument("action", "reply")
-                               .AddArgument("notifId", notif.Id))
+                               .AddArgument("route", route.ActionId))
                            .AddButton(new ToastButton()
                                .SetContent("Dismiss")
                                .AddArgument("action", "dismiss")
-                               .AddArgument("notifId", notif.Id));
+                               .AddArgument("route", route.ActionId));
                 }
                 else
                 {
                     builder.AddButton(new ToastButton()
                                .SetContent("Dismiss")
                                .AddArgument("action", "dismiss")
-                               .AddArgument("notifId", notif.Id));
+                               .AddArgument("route", route.ActionId));
                 }
 
-                builder.Show();
+                builder.Show(toast =>
+                {
+                    toast.Tag = route.Tag;
+                    toast.Group = "LinkDeckPhone";
+                });
                 FileLogger.Info("NotificationPlugin", "Displayed mirrored phone notification on Windows");
             }
             catch (Exception ex)
@@ -262,64 +285,38 @@ namespace LinkDeck.Core.Plugins
             try
             {
                 var args = ToastArguments.Parse(e.Argument);
-                if (!args.TryGetValue("notifId", out var notifId)) return;
-
-                if (!_notificationDeviceMap.TryGetValue(notifId, out var deviceId)) return;
-
-                if (args.TryGetValue("action", out var action))
+                if (!args.TryGetValue("route", out var routeId) || !args.TryGetValue("action", out var action) ||
+                    action is not ("reply" or "dismiss")) return;
+                bool reply = action == "reply";
+                var type = reply ? PacketTypes.NotificationReply : PacketTypes.NotificationDismiss;
+                lock (_routes)
                 {
-                    if (action == "reply")
+                    var route = _routes.Resolve(routeId, reply, peer =>
+                        peer.Allows(PacketTypes.NotificationPost, false) && peer.Allows(type, true));
+                    if (route == null) return;
+                    var id = route.Notification.Id;
+                    var body = JsonSerializer.SerializeToElement(new { id });
+                    if (reply)
                     {
-                        var userInput = e.UserInput;
-                        if (userInput.TryGetValue("replyText", out var replyObj) && replyObj is string replyText && !string.IsNullOrWhiteSpace(replyText))
-                        {
-                            SendReplyToPhone(deviceId, notifId, replyText);
-                        }
+                        if (!e.UserInput.TryGetValue("replyText", out var input) ||
+                            input is not string text || string.IsNullOrWhiteSpace(text)) return;
+                        body = JsonSerializer.SerializeToElement(new { id, text });
                     }
-                    else if (action == "dismiss")
-                    {
-                        SendDismissToPhone(deviceId, notifId);
-                    }
+                    if (route.Owner.Send(new Packet { Type = type, Body = body }))
+                        _routes.Dismiss(route.Owner, id, RemoveToast);
                 }
             }
             catch (Exception ex)
             {
-                FileLogger.Warning("NotificationPlugin", $"Error handling toast activation: {ex.Message}");
-            }
-        }
-
-        public void SendReplyToPhone(string deviceId, string notifId, string text)
-        {
-            var body = JsonSerializer.SerializeToElement(new { id = notifId, text });
-            _connectionManager.Send(deviceId, new Packet { Type = PacketTypes.NotificationReply, Body = body });
-            FileLogger.Info("NotificationPlugin", $"Sent reply to notification {notifId}");
-        }
-
-        public void SendDismissToPhone(string deviceId, string notifId)
-        {
-            var body = JsonSerializer.SerializeToElement(new { id = notifId });
-            _connectionManager.Send(deviceId, new Packet { Type = PacketTypes.NotificationDismiss, Body = body });
-            _activeNotifications.TryRemove(notifId, out _);
-            _notificationDeviceMap.TryRemove(notifId, out _);
-            NotificationDismissed?.Invoke(notifId);
-        }
-
-        private void HandleRemoteDismiss(Packet packet)
-        {
-            if (packet.Body.TryGetProperty("id", out var idP))
-            {
-                var id = idP.GetString();
-                if (!string.IsNullOrEmpty(id))
-                {
-                    _activeNotifications.TryRemove(id, out _);
-                    _notificationDeviceMap.TryRemove(id, out _);
-                    NotificationDismissed?.Invoke(id);
-                }
+                FileLogger.Warning("NotificationPlugin", $"Toast action unavailable ({ex.GetType().Name})");
             }
         }
 
         public Task ShutdownAsync()
         {
+            _connectionManager.DeviceConnected -= PruneDisconnected;
+            _connectionManager.DeviceDisconnected -= RemoveDisconnected;
+            lock (_routes) _routes.Prune(_ => false, RemoveToast);
             try
             {
                 ToastNotificationManagerCompat.OnActivated -= OnToastActivated;

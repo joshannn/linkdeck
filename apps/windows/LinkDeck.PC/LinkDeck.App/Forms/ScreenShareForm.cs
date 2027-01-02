@@ -9,15 +9,23 @@ using LinkDeck.Core.Protocol;
 namespace LinkDeck.App.Forms
 {
     /// <summary>Viewer for a phone screen shared to the paired Windows host.</summary>
-    public sealed class ScreenShareForm : Form
+    public sealed class ScreenShareForm : LinkDeckForm
     {
         private readonly ScreenSharePlugin _screenPlugin;
         private readonly DeviceConnection _connection;
         private readonly PictureBox _viewer = new();
         private readonly CheckBox _allowControl = new();
-        private readonly TextBox _textToSend = new();
-        private readonly Button _sendText = new();
         private readonly List<PointF> _gesture = new();
+        private readonly object _frames = new();
+        private Bitmap? _pending;
+        private bool _closed;
+        private readonly System.Windows.Forms.Timer _movement = new() { Interval = 25 };
+        private long _downTime, _lastSent;
+        private long _rateStart = Environment.TickCount64;
+        private int _presented;
+        private PointF _sentPoint;
+        private Size _dragFrame;
+        private string? _streamId;
         private bool _pointerDown;
         private bool _closingFromPeer;
 
@@ -32,34 +40,23 @@ namespace LinkDeck.App.Forms
             StartPosition = FormStartPosition.CenterScreen;
 
             var toolbar = new Panel { Dock = DockStyle.Top, Height = 42, Padding = new Padding(12, 8, 12, 4) };
-            _allowControl.Text = "Allow PC to control the phone";
+            _allowControl.Text = "Allow PC touch on the phone";
             _allowControl.AutoSize = true;
-            _allowControl.CheckedChanged += (_, _) => _screenPlugin.SetLocalInputPermission(_connection, _allowControl.Checked);
-            toolbar.Controls.Add(_allowControl);
-
-            var keyboardBar = new Panel { Dock = DockStyle.Bottom, Height = 82, Padding = new Padding(10, 5, 10, 5) };
-            var textRow = new Panel { Dock = DockStyle.Top, Height = 34 };
-            var keyRow = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 34, WrapContents = false, FlowDirection = FlowDirection.LeftToRight };
-            _sendText.Text = "Send text";
-            _sendText.Dock = DockStyle.Right;
-            _sendText.Width = 110;
-            _sendText.Click += (_, _) => SendText();
-            _textToSend.Dock = DockStyle.Fill;
-            _textToSend.PlaceholderText = "Type here to send text to the phone (enable remote control first)";
-            _textToSend.KeyDown += (_, e) =>
+            _allowControl.CheckedChanged += (_, _) =>
             {
-                if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; SendText(); }
+                CancelDrag();
+                _screenPlugin.SetLocalInputPermission(_connection, _allowControl.Checked);
             };
-            textRow.Controls.Add(_textToSend);
-            textRow.Controls.Add(_sendText);
-            foreach (var key in new[] { "enter", "tab", "backspace", "escape", "left", "right" })
+            _movement.Tick += (_, _) =>
             {
-                var button = new Button { Text = key switch { "escape" => "Esc", "backspace" => "Backspace", _ => char.ToUpperInvariant(key[0]) + key[1..] }, AutoSize = true, Height = 28, Margin = new Padding(0, 2, 6, 0) };
-                button.Click += (_, _) => _screenPlugin.SendKey(_connection, key);
-                keyRow.Controls.Add(button);
-            }
-            keyboardBar.Controls.Add(keyRow);
-            keyboardBar.Controls.Add(textRow);
+                if (!_pointerDown || _streamId == null) return;
+                var point = _gesture[^1];
+                if (point == _sentPoint && Environment.TickCount64 - _lastSent < 400) return;
+                if (!_screenPlugin.SendPointer(_connection, _streamId, "move", point, _dragFrame)) { CancelDrag(); return; }
+                _sentPoint = point;
+                _lastSent = Environment.TickCount64;
+            };
+            toolbar.Controls.Add(_allowControl);
 
             _viewer.Dock = DockStyle.Fill;
             _viewer.BackColor = Color.Black;
@@ -67,9 +64,11 @@ namespace LinkDeck.App.Forms
             _viewer.MouseDown += ViewerMouseDown;
             _viewer.MouseMove += ViewerMouseMove;
             _viewer.MouseUp += ViewerMouseUp;
+            _viewer.MouseCaptureChanged += (_, _) => { if (!_viewer.Capture) CancelDrag(); };
+            _viewer.Resize += (_, _) => CancelDrag();
+            Deactivate += (_, _) => CancelDrag();
 
             Controls.Add(_viewer);
-            Controls.Add(keyboardBar);
             Controls.Add(toolbar);
             _screenPlugin.FrameReceived += OnFrameReceived;
             _screenPlugin.ShareStopped += OnShareStopped;
@@ -81,28 +80,67 @@ namespace LinkDeck.App.Forms
         private void OnFrameReceived(DeviceConnection connection, Bitmap frame, int sourceWidth, int sourceHeight)
         {
             if (!ReferenceEquals(connection, _connection) || IsDisposed) return;
-            var copy = new Bitmap(frame);
-            try
+            lock (_frames)
             {
-                if (IsHandleCreated)
-                    BeginInvoke(new Action(() =>
-                    {
-                        var old = _viewer.Image;
-                        _viewer.Image = copy;
-                        old?.Dispose();
-                    }));
-                else copy.Dispose();
+                if (_closed || !IsHandleCreated) return;
+                bool schedule = _pending == null;
+                _pending?.Dispose();
+                _pending = new Bitmap(frame);
+                if (!schedule) return;
+                try { BeginInvoke(new Action(Present)); }
+                catch (InvalidOperationException) { _pending.Dispose(); _pending = null; }
             }
-            catch (InvalidOperationException) { copy.Dispose(); }
+        }
+
+        private void Present()
+        {
+            Bitmap? next;
+            lock (_frames) { next = _pending; _pending = null; }
+            if (next == null) return;
+            var old = _viewer.Image;
+            if (old?.Size != next.Size) CancelDrag();
+            _viewer.Image = next;
+            _presented++;
+            var now = Environment.TickCount64;
+            if (now - _rateStart >= 1000)
+            {
+                Text = $"LinkDeck — {_connection.RemoteDeviceName} · {next.Width} × {next.Height} · {1000L * _presented / (now - _rateStart)} fps";
+                if (_screenPlugin.PhoneSound(_connection) is string sound) Text += $" · {sound}";
+                _rateStart = now;
+                _presented = 0;
+            }
+            old?.Dispose();
+        }
+
+        private void CancelDrag()
+        {
+            if (!_pointerDown) return;
+            _pointerDown = false;
+            _movement.Stop();
+            if (_streamId != null) _screenPlugin.SendPointer(_connection, _streamId, "cancel", _sentPoint, _dragFrame);
+            _streamId = null;
+            _viewer.Capture = false;
         }
 
         private void ViewerMouseDown(object? sender, MouseEventArgs e)
         {
             if (!_allowControl.Checked || e.Button != MouseButtons.Left) return;
-            _pointerDown = true;
-            _viewer.Capture = true;
+            if (_pointerDown || _viewer.Image == null) return;
+            _dragFrame = _viewer.Image.Size;
             _gesture.Clear();
             AddPoint(e.Location);
+            if (_gesture.Count == 0) return;
+            _downTime = Environment.TickCount64;
+            _streamId = _screenPlugin.PhonePointerSession(_connection);
+            if (_streamId != null)
+            {
+                _sentPoint = _gesture[0];
+                _lastSent = _downTime;
+                if (!_screenPlugin.SendPointer(_connection, _streamId, "down", _sentPoint, _dragFrame)) return;
+                _movement.Start();
+            }
+            _pointerDown = true;
+            _viewer.Capture = true;
         }
 
         private void ViewerMouseMove(object? sender, MouseEventArgs e)
@@ -116,30 +154,20 @@ namespace LinkDeck.App.Forms
             AddPoint(e.Location);
             _pointerDown = false;
             _viewer.Capture = false;
-            _screenPlugin.SendGesture(_connection, _gesture.ToArray());
+            _movement.Stop();
+            if (_streamId != null) _screenPlugin.SendPointer(_connection, _streamId, "up", _gesture[^1], _dragFrame);
+            else _screenPlugin.SendGesture(_connection, _gesture.ToArray(), (int)Math.Min(3000, Environment.TickCount64 - _downTime));
             _gesture.Clear();
         }
 
         private void AddPoint(Point point)
         {
             if (_viewer.Image is not Image image || _viewer.ClientSize.Width <= 0 || _viewer.ClientSize.Height <= 0) return;
-            var scale = Math.Min(_viewer.ClientSize.Width / (float)image.Width, _viewer.ClientSize.Height / (float)image.Height);
-            var renderedWidth = image.Width * scale;
-            var renderedHeight = image.Height * scale;
-            var left = (_viewer.ClientSize.Width - renderedWidth) / 2f;
-            var top = (_viewer.ClientSize.Height - renderedHeight) / 2f;
-            var x = Math.Clamp((point.X - left) / renderedWidth, 0f, 1f);
-            var y = Math.Clamp((point.Y - top) / renderedHeight, 0f, 1f);
-            if (_gesture.Count == 0 || Math.Abs(_gesture[^1].X - x) + Math.Abs(_gesture[^1].Y - y) > 0.006f)
-                _gesture.Add(new PointF(x, y));
-        }
-
-        private void SendText()
-        {
-            if (!_allowControl.Checked || string.IsNullOrWhiteSpace(_textToSend.Text)) return;
-            _screenPlugin.SendText(_connection, _textToSend.Text);
-            _textToSend.Clear();
-            _textToSend.Focus();
+            var normalized = MirrorGeometry.Normalize(_viewer.ClientSize, image.Size, point, _pointerDown);
+            if (normalized is not PointF p) return;
+            if (_pointerDown && _streamId != null) { _gesture[0] = p; return; }
+            if (_gesture.Count == 512) for (int i = 509; i > 0; i -= 2) _gesture.RemoveAt(i);
+            if (_gesture.Count == 0 || _gesture[^1] != p) _gesture.Add(p);
         }
 
         private void OnShareStopped(DeviceConnection connection)
@@ -152,8 +180,11 @@ namespace LinkDeck.App.Forms
 
         private void OnFormClosed(object? sender, FormClosedEventArgs e)
         {
+            CancelDrag();
+            _movement.Dispose();
             _screenPlugin.FrameReceived -= OnFrameReceived;
             _screenPlugin.ShareStopped -= OnShareStopped;
+            lock (_frames) { _closed = true; _pending?.Dispose(); _pending = null; }
             _viewer.Image?.Dispose();
             if (!_closingFromPeer) _screenPlugin.StopShare(_connection);
         }

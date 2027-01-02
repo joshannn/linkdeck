@@ -3,45 +3,56 @@ using System.Drawing;
 using System.IO;
 using System.Windows.Forms;
 using LinkDeck.Core.Helpers;
+using LinkDeck.Core.Protocol;
 using LinkDeck.Core.Plugins;
 
 namespace LinkDeck.App.Forms
 {
-    public partial class MediaFlyout : Form
+    public partial class MediaFlyout : LinkDeckForm
     {
         private readonly MediaPlugin _mediaPlugin;
         private readonly VolumePlugin _volumePlugin;
-        private readonly string? _activeDeviceId;
+        internal DeviceConnection Peer { get; }
+        private string? _activeDeviceId => Peer.RemoteDeviceId;
         private bool _isPlaying = false;
         private long _durationMs = 0;
 
-        public MediaFlyout(MediaPlugin mediaPlugin, VolumePlugin volumePlugin, string? activeDeviceId)
+        public MediaFlyout(MediaPlugin mediaPlugin, VolumePlugin volumePlugin, DeviceConnection peer)
         {
             InitializeComponent();
             _mediaPlugin = mediaPlugin ?? throw new ArgumentNullException(nameof(mediaPlugin));
             _volumePlugin = volumePlugin ?? throw new ArgumentNullException(nameof(volumePlugin));
-            _activeDeviceId = activeDeviceId;
+            Peer = peer;
+            Text = $"Phone media · {peer.RemoteDeviceName ?? "Phone"}";
 
             // Position flyout in the lower-right above the system taskbar
             var workingArea = Screen.PrimaryScreen?.WorkingArea ?? new Rectangle(0, 0, 1920, 1080);
             Location = new Point(workingArea.Right - Width - 10, workingArea.Bottom - Height - 10);
 
+            lblArtist.Text = lblAlbum.Text = string.Empty;
+            trackBarSeek.Enabled = false;
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
             _mediaPlugin.PhoneMediaStateChanged += OnPhoneMediaStateChanged;
             _volumePlugin.PhoneVolumeChanged += OnPhoneVolumeChanged;
 
-            if (_mediaPlugin.LastPhoneMediaState != null)
+            if (_mediaPlugin.GetPhoneMediaState(Peer) is { } state)
             {
-                UpdateUiWithState(_mediaPlugin.LastPhoneMediaState);
+                UpdateUiWithState(state);
             }
 
-            if (_volumePlugin.LastPhoneVolumeStreams != null)
+            if (_volumePlugin.GetPhoneVolumeStreams(Peer) is { } streams)
             {
-                trackBarVolume.Value = Math.Clamp(_volumePlugin.LastPhoneVolumeStreams.Media, 0, 100);
+                trackBarVolume.Value = Math.Clamp(streams.Media, 0, 100);
             }
         }
 
-        private void OnPhoneMediaStateChanged(MediaStateSnapshot state)
+        private void OnPhoneMediaStateChanged(DeviceConnection source, MediaStateSnapshot state)
         {
+            if (!ReferenceEquals(source, Peer) || IsDisposed || !IsHandleCreated) return;
             if (InvokeRequired)
             {
                 BeginInvoke(new Action(() => UpdateUiWithState(state)));
@@ -62,6 +73,7 @@ namespace LinkDeck.App.Forms
             btnPlayPause.Text = _isPlaying ? "⏸" : "▶";
 
             _durationMs = state.DurationMs;
+            trackBarSeek.Enabled = _durationMs > 0;
             if (_durationMs > 0)
             {
                 trackBarSeek.Maximum = 1000;
@@ -78,8 +90,9 @@ namespace LinkDeck.App.Forms
             }
         }
 
-        private void OnPhoneVolumeChanged(PhoneVolumeStreams streams)
+        private void OnPhoneVolumeChanged(DeviceConnection source, PhoneVolumeStreams streams)
         {
+            if (!ReferenceEquals(source, Peer) || IsDisposed || !IsHandleCreated) return;
             if (InvokeRequired)
             {
                 BeginInvoke(new Action(() => trackBarVolume.Value = Math.Clamp(streams.Media, 0, 100)));

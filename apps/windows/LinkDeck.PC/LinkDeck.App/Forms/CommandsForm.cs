@@ -3,7 +3,7 @@ using System.Windows.Forms;
 
 namespace LinkDeck.App.Forms
 {
-    public partial class CommandsForm : Form
+    public partial class CommandsForm : LinkDeckForm
     {
         public string CommandName { get; private set; } = "";
         public string CommandLine { get; private set; } = "";

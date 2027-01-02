@@ -4,15 +4,24 @@ using LinkDeck.Core.Protocol;
 
 namespace LinkDeck.App.Forms
 {
-    public partial class PairingForm : Form
+    public partial class PairingForm : LinkDeckForm
     {
         private readonly PairingRequest _request;
         private readonly Func<bool> _isCurrent;
         private readonly System.Windows.Forms.Timer _timer;
 
+        private readonly CheckBox _screen = new() { Text = "Allow screen sharing both ways without asking again", AutoSize = true };
+        public bool TrustedScreen => _screen.Checked;
+
         public PairingForm(PairingRequest request, Func<bool> isCurrent)
         {
             InitializeComponent();
+            _screen.Location = new System.Drawing.Point(btnAccept.Left / 2, btnAccept.Top);
+            int space = _screen.PreferredSize.Height + 12;
+            Height += space;
+            btnAccept.Top += space;
+            btnReject.Top += space;
+            Controls.Add(_screen);
             _request = request;
             _isCurrent = isCurrent;
             var deviceId = request.DeviceId;

@@ -193,10 +193,11 @@ namespace LinkDeck.Core.Helpers
             }
         }
 
-        public static void SendSpecialKey(string keyName)
+        private static ushort ResolveKey(string keyName)
         {
-            string lower = keyName.ToLowerInvariant();
-            ushort vk = lower switch
+            if (keyName.Length == 1 && char.IsAsciiLetterOrDigit(keyName[0]))
+                return char.ToUpperInvariant(keyName[0]);
+            return keyName.ToLowerInvariant() switch
             {
                 "esc" or "escape" => 0x1B,
                 "tab" => 0x09,
@@ -227,70 +228,54 @@ namespace LinkDeck.Core.Helpers
                 "win" or "windows" => 0x5B,
                 _ => 0
             };
+        }
 
-            if (vk != 0)
+        private static bool Extended(ushort key) => key is >= 0x21 and <= 0x28 or 0x2E or 0x5B;
+
+        public static void SendSpecialKey(string keyName)
+        {
+            var key = ResolveKey(keyName);
+            if (key != 0) SendSingleKey(key, Extended(key));
+        }
+
+        internal static (ushort Key, bool Up, bool Extended)[] ComboEvents(string key, string[] modifiers)
+        {
+            ushort main = ResolveKey(key);
+            if (main == 0) return [];
+            var keys = new List<ushort>();
+            foreach (var modifier in modifiers)
             {
-                bool extended = vk is 0x21 or 0x22 or 0x23 or 0x24 or 0x25 or 0x26 or 0x27 or 0x28 or 0x2E or 0x5B;
-                SendSingleKey(vk, extended);
+                ushort code = modifier.ToLowerInvariant() switch
+                {
+                    "ctrl" or "control" => 0x11,
+                    "alt" => 0x12,
+                    "shift" => 0x10,
+                    "win" or "windows" => 0x5B,
+                    _ => 0
+                };
+                if (code == 0) return [];
+                if (code != main && !keys.Contains(code)) keys.Add(code);
             }
+            keys.Add(main);
+            return keys.Select(k => (k, false, Extended(k)))
+                .Concat(keys.AsEnumerable().Reverse().Select(k => (k, true, Extended(k)))).ToArray();
         }
 
         public static void SendCombo(string key, string[] modifiers)
         {
-            var modVks = new System.Collections.Generic.List<ushort>();
-            foreach (var m in modifiers)
+            var events = ComboEvents(key, modifiers);
+            if (events.Length == 0) return;
+            var inputs = events.Select(e => new INPUT
             {
-                switch (m.ToLowerInvariant())
+                type = INPUT_KEYBOARD,
+                ki = new KEYBDINPUT
                 {
-                    case "ctrl" or "control": modVks.Add(0x11); break;
-                    case "alt": modVks.Add(0x12); break;
-                    case "shift": modVks.Add(0x10); break;
-                    case "win" or "windows": modVks.Add(0x5B); break;
+                    wVk = e.Key,
+                    dwFlags = (e.Up ? KEYEVENTF_KEYUP : 0) | (e.Extended ? KEYEVENTF_EXTENDEDKEY : 0)
                 }
-            }
-
-            ushort mainVk = 0;
-            if (key.Length == 1 && char.IsLetterOrDigit(key[0]))
-            {
-                mainVk = (ushort)char.ToUpper(key[0]);
-            }
-            else
-            {
-                switch (key.ToLowerInvariant())
-                {
-                    case "c": mainVk = 0x43; break;
-                    case "v": mainVk = 0x56; break;
-                    case "x": mainVk = 0x58; break;
-                    case "a": mainVk = 0x41; break;
-                    case "z": mainVk = 0x5A; break;
-                    case "tab": mainVk = 0x09; break;
-                    case "f4": mainVk = 0x73; break;
-                    default: SendSpecialKey(key); return;
-                }
-            }
-
-            try
-            {
-                // Press modifiers
-                foreach (var mod in modVks)
-                {
-                    SendKeyRaw(mod, false);
-                }
-
-                // Press and release main key
-                SendKeyRaw(mainVk, false);
-                SendKeyRaw(mainVk, true);
-
-                // Release modifiers in reverse
-                for (int i = modVks.Count - 1; i >= 0; i--)
-                {
-                    SendKeyRaw(modVks[i], true);
-                }
-            }
-            catch (Exception ex)
-            {
-                FileLogger.Warning("InputSimulator", $"SendCombo error: {ex.Message}");
-            }
+            }).ToArray();
+            if (SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>()) != inputs.Length)
+                FileLogger.Warning("InputSimulator", "Windows did not accept the full shortcut");
         }
 
         // --- Presentation Remote ---
@@ -316,19 +301,5 @@ namespace LinkDeck.Core.Helpers
             }
         }
 
-        private static void SendKeyRaw(ushort vk, bool keyUp)
-        {
-            var input = new INPUT[1];
-            input[0] = new INPUT
-            {
-                type = INPUT_KEYBOARD,
-                ki = new KEYBDINPUT
-                {
-                    wVk = vk,
-                    dwFlags = keyUp ? KEYEVENTF_KEYUP : 0
-                }
-            };
-            SendInput(1, input, Marshal.SizeOf<INPUT>());
-        }
     }
 }

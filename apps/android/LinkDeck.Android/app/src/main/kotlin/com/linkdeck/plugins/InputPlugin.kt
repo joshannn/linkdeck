@@ -53,12 +53,12 @@ class InputPlugin(
         connectionManager.send(deviceId, Packet(type = PacketType.INPUT_MOUSE, body = body))
     }
 
-    fun sendMouseDown(deviceId: String, isRight: Boolean = false) {
+    fun sendMouseDown(deviceId: String, isRight: Boolean = false): Boolean {
         val body = buildJsonObject {
             put("action", "mousedown")
             put("right", isRight)
         }
-        connectionManager.send(deviceId, Packet(type = PacketType.INPUT_MOUSE, body = body))
+        return connectionManager.send(deviceId, Packet(type = PacketType.INPUT_MOUSE, body = body))
     }
 
     fun sendMouseUp(deviceId: String, isRight: Boolean = false) {
@@ -71,29 +71,37 @@ class InputPlugin(
 
     // --- Keyboard ---
 
-    fun sendText(deviceId: String, text: String) {
+    fun sendText(deviceId: String, text: String): Boolean {
         val body = buildJsonObject {
             put("action", "type")
             put("text", text)
         }
-        connectionManager.send(deviceId, Packet(type = PacketType.INPUT_KEYBOARD, body = body))
+        return connectionManager.send(deviceId, Packet(type = PacketType.INPUT_KEYBOARD, body = body))
     }
 
-    fun sendSpecialKey(deviceId: String, key: String) {
+    fun placeWindow(deviceId: String, left: Boolean): Boolean {
+        val body = buildJsonObject {
+            put("action", "place")
+            put("side", if (left) "left" else "right")
+        }
+        return connectionManager.send(deviceId, Packet(type = PacketType.INPUT_KEYBOARD, body = body))
+    }
+
+    fun sendSpecialKey(deviceId: String, key: String): Boolean {
         val body = buildJsonObject {
             put("action", "key")
             put("key", key)
         }
-        connectionManager.send(deviceId, Packet(type = PacketType.INPUT_KEYBOARD, body = body))
+        return connectionManager.send(deviceId, Packet(type = PacketType.INPUT_KEYBOARD, body = body))
     }
 
-    fun sendKeyCombo(deviceId: String, key: String, modifiers: List<String>) {
+    fun sendKeyCombo(deviceId: String, key: String, modifiers: List<String>): Boolean {
         val body = buildJsonObject {
             put("action", "combo")
             put("key", key)
             put("modifiers", JsonArray(modifiers.map { JsonPrimitive(it) }))
         }
-        connectionManager.send(deviceId, Packet(type = PacketType.INPUT_KEYBOARD, body = body))
+        return connectionManager.send(deviceId, Packet(type = PacketType.INPUT_KEYBOARD, body = body))
     }
 
     // --- Presentation Remote ---

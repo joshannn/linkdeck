@@ -2,7 +2,6 @@ using System;
 using System.Drawing;
 using System.IO;
 using System.Linq;
-using System.Reflection;
 using System.Windows.Forms;
 using LinkDeck.App.Forms;
 using LinkDeck.Core.Config;
@@ -61,10 +60,6 @@ namespace LinkDeck.App
         private SettingsForm? _settingsForm;
         private MediaFlyout? _mediaFlyout;
         private PairingForm? _activePairingForm;
-
-        private Icon _iconConnected = SystemIcons.Application;
-        private Icon _iconDisconnected = SystemIcons.Information;
-        private Icon _iconPairing = SystemIcons.Question;
 
         public TrayApplicationContext()
         {
@@ -150,64 +145,40 @@ namespace LinkDeck.App
                 _ = _pluginManager.RoutePacketAsync(conn, packet);
             };
 
-            // 8. Load tray icons
-            LoadIcons();
-
-            // 9. Build context menu and NotifyIcon
+            // 8. Build context menu and NotifyIcon
             _contextMenu = BuildContextMenu();
             _notifyIcon = new NotifyIcon
             {
-                Icon = _iconDisconnected,
+                Icon = LinkDeckIcons.Disconnected,
                 ContextMenuStrip = _contextMenu,
                 Text = "LinkDeck - Disconnected",
                 Visible = true
             };
             _notifyIcon.DoubleClick += (s, e) => ShowSettings();
 
-            // 10. Wire events
+            // 9. Wire events
             WireEvents();
 
-            // 11. Start services asynchronously
+            // 10. Start services asynchronously
             StartServicesAsync();
         }
-
-        private void LoadIcons()
-        {
-            try
-            {
-                var asm = Assembly.GetExecutingAssembly();
-                var resDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Resources");
-
-                string pathConn = Path.Combine(resDir, "tray_connected.ico");
-                string pathDisc = Path.Combine(resDir, "tray_disconnected.ico");
-                string pathPair = Path.Combine(resDir, "tray_pairing.ico");
-
-                _iconConnected = File.Exists(pathConn) ? new Icon(pathConn) : SystemIcons.Application;
-                _iconDisconnected = File.Exists(pathDisc) ? new Icon(pathDisc) : SystemIcons.Information;
-                _iconPairing = File.Exists(pathPair) ? new Icon(pathPair) : SystemIcons.Question;
-            }
-            catch (Exception ex)
-            {
-                FileLogger.Warning("TrayApp", $"Error loading custom icons: {ex.Message}");
-                _iconConnected = SystemIcons.Application;
-                _iconDisconnected = SystemIcons.Information;
-                _iconPairing = SystemIcons.Question;
-            }
-        }
-
 
         private ContextMenuStrip BuildContextMenu()
         {
             var menu = new ContextMenuStrip();
 
-            var statusItem = new ToolStripMenuItem("LinkDeck: Disconnected") { Enabled = false };
+            var statusItem = new ToolStripMenuItem("Devices && privacy...", null, (_, _) =>
+            {
+                ShowSettings();
+                _settingsForm?.ShowDevices();
+            });
             menu.Items.Add(statusItem);
             menu.Items.Add(new ToolStripSeparator());
 
             var mediaItem = new ToolStripMenuItem("Phone Media Controller...", null, (s, e) => ShowMediaFlyout());
             menu.Items.Add(mediaItem);
 
-            var phoneDataItem = new ToolStripMenuItem("Phone Call History & Messages...", null, (s, e) => ShowPhoneData());
+            var phoneDataItem = new ToolStripMenuItem("Phone Call History && Messages...", null, (s, e) => ShowPhoneData());
             menu.Items.Add(phoneDataItem);
 
             var windowsNotificationsItem = new ToolStripMenuItem("Enable Windows notifications on Android...", null, async (s, e) =>
@@ -218,12 +189,14 @@ namespace LinkDeck.App
                         ? MessageBoxIcon.Information
                         : MessageBoxIcon.Warning);
             });
-            menu.Items.Add(windowsNotificationsItem);
 
-            menu.Items.Add("Find My Phone", null, (_, _) => FindMyPhone(true));
-            menu.Items.Add("Stop Phone Ring", null, (_, _) => FindMyPhone(false));
+
+            menu.Items.Add(new ToolStripSeparator());
+            var findItem = menu.Items.Add("Find My Phone", null, (_, _) => FindMyPhone(true));
+            var stopItem = menu.Items.Add("Stop Phone Ring", null, (_, _) => FindMyPhone(false));
             menu.Items.Add("Stop PC Ring", null, (_, _) => _findPhonePlugin.StopLocal());
 
+            menu.Items.Add(new ToolStripSeparator());
             var sendClipItem = new ToolStripMenuItem("Send Clipboard to Phone", null, (s, e) => SendClipboardToPhone());
             menu.Items.Add(sendClipItem);
 
@@ -238,11 +211,23 @@ namespace LinkDeck.App
             var sendFileItem = new ToolStripMenuItem("Send File to Phone...", null, (s, e) => SendFileToPhone());
             menu.Items.Add(sendFileItem);
 
+            menu.Items.Add(new ToolStripSeparator());
             var muteMicItem = new ToolStripMenuItem("Toggle Microphone Mute", null, (s, e) => _micPlugin.ToggleMic());
             menu.Items.Add(muteMicItem);
 
             var browserMediaItem = new ToolStripMenuItem("Browser Media Extension Setup...", null, (s, e) => ShowBrowserMediaSetup());
-            menu.Items.Add(browserMediaItem);
+            var setup = new ToolStripMenuItem("Setup");
+            setup.DropDownItems.Add(windowsNotificationsItem);
+            setup.DropDownItems.Add(browserMediaItem);
+            menu.Items.Add(setup);
+            menu.Opening += (_, _) =>
+            {
+                UpdateTrayStatus();
+                bool online = _connectionManager.GetActiveConnections().Count > 0;
+                foreach (var item in new[] { mediaItem, phoneDataItem, findItem, stopItem, sendClipItem, getClipItem, sendFileItem })
+                    item.Enabled = online;
+                muteMicItem.Text = _audioManager.IsMicMuted() ? "Unmute PC microphone" : "Mute PC microphone";
+            };
 
             menu.Items.Add(new ToolStripSeparator());
 
@@ -267,9 +252,9 @@ namespace LinkDeck.App
 
         private void WireEvents()
         {
-            _screenSharePlugin.IncomingShareRequested += (connection, direction, port, sourceWidth, sourceHeight) =>
+            _screenSharePlugin.IncomingShareRequested += (connection, direction, port, sourceWidth, sourceHeight, audio) =>
             {
-                PostToUi(() => HandleScreenShareRequest(connection, direction, port, sourceWidth, sourceHeight));
+                PostToUi(() => HandleScreenShareRequest(connection, direction, port, sourceWidth, sourceHeight, audio));
             };
 
             _findPhonePlugin.PcRinging += () => PostToUi(() =>
@@ -318,47 +303,90 @@ namespace LinkDeck.App
             SetupHotkeys();
         }
 
-        private void HandleScreenShareRequest(DeviceConnection connection, string direction, int port, int sourceWidth, int sourceHeight)
+        private void ShowSharingBar(DeviceConnection peer, string name, bool audio)
         {
-            if (!ScreenSharePlugin.CanShare(connection)) return;
-            if (direction == "pc_to_phone")
+            var bar = new LinkDeckForm
             {
-                var result = MessageBox.Show(
-                    $"{connection.RemoteDeviceName ?? "A paired phone"} wants to view and control this PC screen. Allow this session?",
-                    "LinkDeck Screen Share",
-                    MessageBoxButtons.YesNo,
-                    MessageBoxIcon.Warning);
-                if (result == DialogResult.Yes)
+                Text = $"Sharing {(audio ? "screen and sound" : "screen")} with {name}",
+                FormBorderStyle = FormBorderStyle.FixedToolWindow, TopMost = true,
+                ClientSize = new Size(395, 46), StartPosition = FormStartPosition.Manual,
+                Location = new Point(24, 24)
+            };
+            var touch = new CheckBox { Text = "Allow phone touch and keyboard", AutoSize = true, Left = 10, Top = 13 };
+            var stop = new Button { Text = "Stop sharing", Left = 265, Top = 7, Width = 120, Height = 32 };
+            bar.Controls.AddRange([touch, stop]);
+            touch.CheckedChanged += (_, _) => _screenSharePlugin.SetLocalInputPermission(peer, touch.Checked);
+            stop.Click += (_, _) => bar.Close();
+            bool ended = false;
+            void Stopped(DeviceConnection connection)
+            {
+                if (connection != peer) return;
+                ended = true;
+                PostToUi(() => { if (!bar.IsDisposed) bar.Close(); });
+            }
+            _screenSharePlugin.ShareStopped += Stopped;
+            bar.FormClosed += (_, _) =>
+            {
+                _screenSharePlugin.ShareStopped -= Stopped;
+                if (!ended) _screenSharePlugin.StopShare(peer);
+            };
+            bar.Show();
+        }
+
+        private void HandleScreenShareRequest(DeviceConnection connection, string direction, int port, int sourceWidth, int sourceHeight, ScreenAudioOffer? audio)
+        {
+            if (!ScreenSharePlugin.CanShare(connection) || connection.RemoteDeviceId is not string id) return;
+            var device = _deviceStore.Get(id);
+            if (device == null || !string.Equals(device.CertFingerprint, connection.RemoteFingerprint, StringComparison.OrdinalIgnoreCase)) return;
+            if (direction is not ("pc_to_phone" or "phone_to_pc")) { _screenSharePlugin.RejectShare(connection); return; }
+            bool desktop = direction == "pc_to_phone";
+            bool shareAudio = desktop && audio != null && device.TrustedAudio;
+            bool remembered = device.TrustedScreen;
+            if (!remembered)
+            {
+                using var dialog = new ShareApprovalForm(device.DeviceName, desktop, audio != null);
+                if (dialog.ShowDialog() != DialogResult.OK || !ScreenSharePlugin.CanShare(connection))
                 {
-                    if (!ScreenSharePlugin.CanShare(connection)) return;
-                    try { _screenSharePlugin.AcceptPcShare(connection, port, allowPhoneInput: true); }
-                    catch (Exception ex)
-                    {
-                        FileLogger.Warning("ScreenShare", $"Screen request ended: {ex.Message}");
-                        _screenSharePlugin.RejectShare(connection);
-                    }
-                }
-                else
                     _screenSharePlugin.RejectShare(connection);
+                    return;
+                }
+                shareAudio = desktop && audio != null && dialog.Audio;
+                if (dialog.Remember)
+                {
+                    try
+                    {
+                        remembered = _deviceStore.UpdatePermissions(device, device.DeviceName, device.EnabledPlugins, device.SendPlugins, true, shareAudio);
+                    }
+                    catch (Exception) { remembered = false; }
+                    if (!remembered) { _screenSharePlugin.RejectShare(connection, "Could not save screen access"); return; }
+                }
+            }
+            bool StillAllowed()
+            {
+                var saved = _deviceStore.Get(id);
+                return !remembered || (saved?.TrustedScreen == true && (!shareAudio || saved.TrustedAudio));
+            }
+            if (desktop)
+            {
+                try
+                {
+                    _screenSharePlugin.AcceptPcShare(connection, port, false, shareAudio ? audio : null, StillAllowed);
+                    ShowSharingBar(connection, device.DeviceName, shareAudio);
+                }
+                catch (Exception ex)
+                {
+                    FileLogger.Warning("ScreenShare", $"Screen request ended: {ex.Message}");
+                    _screenSharePlugin.StopShare(connection);
+                    _screenSharePlugin.RejectShare(connection);
+                }
                 return;
             }
 
             if (direction == "phone_to_pc")
             {
-                var result = MessageBox.Show(
-                    $"{connection.RemoteDeviceName ?? "A paired phone"} wants to share its screen with this PC. Allow viewing? Remote control stays off until enabled in the viewer and on the phone.",
-                    "LinkDeck Screen Share",
-                    MessageBoxButtons.YesNo,
-                    MessageBoxIcon.Warning);
-                if (result != DialogResult.Yes)
-                {
-                    _screenSharePlugin.RejectShare(connection);
-                    return;
-                }
-
                 try
                 {
-                    _screenSharePlugin.AcceptPhoneShare(connection, sourceWidth, sourceHeight);
+                    _screenSharePlugin.AcceptPhoneShare(connection, sourceWidth, sourceHeight, StillAllowed, audio);
                     var viewer = new ScreenShareForm(_screenSharePlugin, connection);
                     viewer.Show();
                 }
@@ -382,15 +410,12 @@ namespace LinkDeck.App
                 _hotkeyManager.RegisterHotkey(
                     GlobalHotkeyManager.MOD_CONTROL | GlobalHotkeyManager.MOD_ALT,
                     0x20, // VK_SPACE
-                    () =>
+                    () => WithPhoneTarget(peer =>
                     {
-                        var devId = _connectionManager.GetActiveConnections().Keys.FirstOrDefault();
-                        if (devId != null)
-                        {
-                            bool playing = _mediaPlugin.LastPhoneMediaState?.IsPlaying ?? false;
-                            _mediaPlugin.SendCommandToPhone(devId, playing ? "pause" : "play");
-                        }
-                    },
+                        if (peer.RemoteDeviceId is not string id) return;
+                        bool playing = _mediaPlugin.GetPhoneMediaState(peer)?.IsPlaying ?? false;
+                        _mediaPlugin.SendCommandToPhone(id, playing ? "pause" : "play");
+                    }),
                     out _
                 );
 
@@ -445,33 +470,32 @@ namespace LinkDeck.App
 
         private void UpdateTrayStatus()
         {
-            var active = _connectionManager.GetActiveConnections();
-            if (active.Values.FirstOrDefault() is { } firstDev)
+            var active = _connectionManager.GetActiveConnections().Values.ToArray();
+            if (_mediaFlyout is { IsDisposed: false } flyout && !active.Contains(flyout.Peer))
+                flyout.Close();
+            string status = active.Length switch
             {
-                string name = firstDev.RemoteDeviceName ?? "Phone";
-                _notifyIcon.Icon = _iconConnected;
-                _notifyIcon.Text = $"LinkDeck - Connected: {name}";
-                _contextMenu.Items[0].Text = $"Connected: {name}";
-            }
-            else
-            {
-                _notifyIcon.Icon = _iconDisconnected;
-                _notifyIcon.Text = "LinkDeck - Disconnected";
-                _contextMenu.Items[0].Text = "LinkDeck: No device connected";
-            }
+                0 => "Disconnected",
+                1 => active[0].RemoteDeviceName ?? "Phone connected",
+                _ => $"{active.Length} devices connected"
+            };
+            if (status.Length > 48) status = status[..47] + "…";
+            if (_activePairingForm == null) _notifyIcon.Icon = active.Length > 0 ? LinkDeckIcons.Connected : LinkDeckIcons.Disconnected;
+            _notifyIcon.Text = $"LinkDeck - {status}";
+            _contextMenu.Items[0].Text = $"{status.Replace("&", "&&")} · Devices && privacy...";
         }
 
         private void ShowPairingDialog(PairingRequest request)
         {
             if (!_connectionManager.IsCurrentRequest(request)) return;
-            _notifyIcon.Icon = _iconPairing;
+            _notifyIcon.Icon = LinkDeckIcons.Pairing;
             _activePairingForm?.Close();
             using var dialog = new PairingForm(request, () => _connectionManager.IsCurrentRequest(request));
             _activePairingForm = dialog;
 
             if (dialog.ShowDialog() == DialogResult.OK)
             {
-                if (!_connectionManager.AcceptPairing(request))
+                if (!_connectionManager.AcceptPairing(request, dialog.TrustedScreen))
                     _notifyIcon.ShowBalloonTip(3000, "Pairing expired", "Start pairing again on your phone.", ToolTipIcon.Warning);
             }
             else
@@ -496,36 +520,27 @@ namespace LinkDeck.App
                     _discoveryManager
                 );
             }
+            if (_settingsForm.WindowState == FormWindowState.Minimized)
+                _settingsForm.WindowState = FormWindowState.Normal;
             _settingsForm.Show();
             _settingsForm.BringToFront();
         }
 
-        private void ShowMediaFlyout()
+        private void ShowMediaFlyout() => WithPhoneTarget(peer =>
         {
-            string? devId = _connectionManager.GetActiveConnections().Keys.FirstOrDefault();
+            if (_mediaFlyout is { IsDisposed: false } current && !ReferenceEquals(current.Peer, peer))
+                current.Close();
             if (_mediaFlyout == null || _mediaFlyout.IsDisposed)
-            {
-                _mediaFlyout = new MediaFlyout(_mediaPlugin, _volumePlugin, devId);
-            }
+                _mediaFlyout = new MediaFlyout(_mediaPlugin, _volumePlugin, peer);
             _mediaFlyout.Show();
             _mediaFlyout.BringToFront();
-        }
+        });
 
-        private void ShowPhoneData()
+        private void ShowPhoneData() => WithPhoneTarget(peer =>
         {
-            var active = _connectionManager.GetActiveConnections().FirstOrDefault();
-            if (active.Value == null)
-            {
-                MessageBox.Show("No phone is currently connected.", "Phone Data", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                return;
-            }
-
-            using var form = new PhoneDataForm(
-                _phonePlugin,
-                active.Value,
-                active.Value.RemoteDeviceName ?? "Phone");
+            using var form = new PhoneDataForm(_phonePlugin, peer, peer.RemoteDeviceName ?? "Phone");
             form.ShowDialog();
-        }
+        });
 
         private void ShowBrowserMediaSetup()
         {
@@ -557,7 +572,15 @@ namespace LinkDeck.App
             if (peers.Length == 1) { action(peers[0]); return; }
             var picker = new ContextMenuStrip();
             foreach (var peer in peers)
-                picker.Items.Add($"{peer.RemoteDeviceName} · {peer.RemoteDeviceId}", null, (_, _) => action(peer));
+            {
+                string id = peer.RemoteDeviceId ?? "";
+                string name = (peer.RemoteDeviceName ?? "Phone").Replace("&", "&&");
+                picker.Items.Add($"{name} · {id[Math.Max(0, id.Length - 6)..]}", null, (_, _) =>
+                {
+                    if (_connectionManager.GetActiveConnections().Values.Contains(peer)) action(peer);
+                    else _notifyIcon.ShowBalloonTip(2000, "LinkDeck", "Phone disconnected. Choose again.", ToolTipIcon.Info);
+                });
+            }
             picker.Closed += (_, _) => PostToUi(picker.Dispose);
             picker.Show(Cursor.Position);
         }
@@ -578,23 +601,22 @@ namespace LinkDeck.App
                 _notifyIcon.ShowBalloonTip(2000, "Clipboard", "Clipboard request unavailable.", ToolTipIcon.Info);
         });
 
-        private async void SendFileToPhone()
+        private void SendFileToPhone() => WithPhoneTarget(async peer =>
         {
-            string? devId = _connectionManager.GetActiveConnections().Keys.FirstOrDefault();
-            if (devId == null)
-            {
-                MessageBox.Show("No phone is currently connected.", "Send File", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                return;
-            }
-
+            if (peer.RemoteDeviceId is not string devId) return;
             using var ofd = new OpenFileDialog
             {
-                Title = "Select File to Send to Phone",
+                Title = $"Send file to {peer.RemoteDeviceName ?? "Phone"}",
                 Filter = "All Files (*.*)|*.*"
             };
 
             if (ofd.ShowDialog() == DialogResult.OK)
             {
+                if (!_connectionManager.GetActiveConnections().Values.Contains(peer))
+                {
+                    _notifyIcon.ShowBalloonTip(3000, "File not sent", "Phone disconnected. Choose again.", ToolTipIcon.Warning);
+                    return;
+                }
                 _notifyIcon.ShowBalloonTip(3000, "Sending File", $"Sending {Path.GetFileName(ofd.FileName)}...", ToolTipIcon.Info);
                 try { await _filePlugin.SendFileToPhoneAsync(devId, ofd.FileName); }
                 catch (UnauthorizedAccessException ex)
@@ -602,7 +624,7 @@ namespace LinkDeck.App
                     _notifyIcon.ShowBalloonTip(3000, "File not sent", ex.Message, ToolTipIcon.Warning);
                 }
             }
-        }
+        });
 
         private void ExitApp()
         {

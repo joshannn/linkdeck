@@ -42,7 +42,7 @@ import com.linkdeck.ui.screens.DeviceListScreen
 import com.linkdeck.ui.screens.FileBrowserScreen
 import com.linkdeck.ui.screens.FileScreen
 import com.linkdeck.ui.screens.FindPhoneRingingScreen
-import com.linkdeck.ui.screens.KeyboardScreen
+import com.linkdeck.ui.screens.ControlScreen
 import com.linkdeck.ui.screens.LogViewerScreen
 import com.linkdeck.ui.screens.MediaControlScreen
 import com.linkdeck.ui.screens.PairingScreen
@@ -53,7 +53,6 @@ import com.linkdeck.ui.screens.ScreenshotScreen
 import com.linkdeck.ui.screens.ScreenShareScreen
 import com.linkdeck.ui.screens.SettingsScreen
 import com.linkdeck.ui.screens.StatusScreen
-import com.linkdeck.ui.screens.TouchpadScreen
 import com.linkdeck.ui.theme.LinkDeckTheme
 
 class MainActivity : ComponentActivity() {
@@ -61,6 +60,7 @@ class MainActivity : ComponentActivity() {
     private var boundService by mutableStateOf<LinkDeckService?>(null)
     private var isBound by mutableStateOf(false)
     private var currentRoute: String? = null
+    private var routeDeviceId: String? = null
     private var pendingShareIntent: Intent? = null
     private var resumed by mutableStateOf(false)
     private var focused by mutableStateOf(false)
@@ -101,6 +101,7 @@ class MainActivity : ComponentActivity() {
                 val navController = rememberNavController()
                 val backStackEntry by navController.currentBackStackEntryAsState()
                 currentRoute = backStackEntry?.destination?.route
+                routeDeviceId = backStackEntry?.arguments?.getString("deviceId")
 
                 val isReady by service?.isReadyFlow?.collectAsState() ?: remember { mutableStateOf(false) }
 
@@ -200,8 +201,7 @@ class MainActivity : ComponentActivity() {
                                     navController.navigate(Routes.pairing(id, Uri.encode(name), code))
                                 },
                                 onNavigateToMedia = { navController.navigate(Routes.media(it)) },
-                                onNavigateToTouchpad = { navController.navigate(Routes.touchpad(it)) },
-                                onNavigateToKeyboard = { navController.navigate(Routes.keyboard(it)) },
+                                onNavigateToControl = { navController.navigate(Routes.control(it)) },
                                 onNavigateToPresentation = { navController.navigate(Routes.presentation(it)) },
                                 onNavigateToPower = { navController.navigate(Routes.power(it)) },
                                 onNavigateToClipboard = { navController.navigate(Routes.clipboard(it)) },
@@ -242,20 +242,10 @@ class MainActivity : ComponentActivity() {
                             MediaControlScreen(service = service, deviceId = devId, onBack = { navController.popBackStack() })
                         }
 
-                        composable(Routes.TOUCHPAD) { entry ->
+                        composable(Routes.CONTROL) { entry ->
                             val devId = entry.arguments?.getString("deviceId") ?: ""
-                            TouchpadScreen(
-                                service = service,
-                                deviceId = devId,
-                                onBack = { navController.popBackStack() },
-                                onOpenKeyboard = { navController.navigate(Routes.keyboard(devId)) },
-                                onOpenPresentation = { navController.navigate(Routes.presentation(devId)) }
-                            )
-                        }
-
-                        composable(Routes.KEYBOARD) { entry ->
-                            val devId = entry.arguments?.getString("deviceId") ?: ""
-                            KeyboardScreen(service = service, deviceId = devId, onBack = { navController.popBackStack() })
+                            ControlScreen(service, devId, onBack = { navController.popBackStack() },
+                                onOpenPresentation = { navController.navigate(Routes.presentation(devId)) })
                         }
 
                         composable(Routes.PRESENTATION) { entry ->
@@ -391,11 +381,12 @@ class MainActivity : ComponentActivity() {
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         val service = boundService
         if (currentRoute == Routes.MEDIA && service != null && service.isReadyFlow.value) {
-            val devId = service.activeTargetDeviceId
+            val devId = routeDeviceId
             if (useHardwareVolumeKeys && devId != null) {
                 val volPlugin = service.pluginManager.getPlugin("volume") as? VolumePlugin
                 if (volPlugin != null) {
-                    val cur = volPlugin.pcVolumeState.value.masterLevel
+                    val peer = volPlugin.connections.value[devId] ?: return super.onKeyDown(keyCode, event)
+                    val cur = volPlugin.byPeer.value[peer]?.masterLevel ?: return super.onKeyDown(keyCode, event)
                     if (keyCode == KeyEvent.KEYCODE_VOLUME_UP) {
                         volPlugin.setMasterVolume(devId, (cur + 5).coerceAtMost(100))
                         return true

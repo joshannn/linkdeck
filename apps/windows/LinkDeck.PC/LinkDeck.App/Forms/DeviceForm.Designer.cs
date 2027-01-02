@@ -11,6 +11,8 @@ namespace LinkDeck.App.Forms
         private readonly TextBox txtId = new() { ReadOnly = true };
         private readonly TextBox txtFingerprint = new() { ReadOnly = true, Multiline = true };
         private readonly Label status = new() { AutoEllipsis = true };
+        private readonly CheckBox trustScreen = new() { Text = "Allow screen sharing both ways without asking again" };
+        private readonly CheckBox trustAudio = new() { Text = "Include PC system audio when requested during a share" };
         private readonly Label grants = new();
         private readonly Button connectionAction = new();
         private readonly Button forget = new() { Text = "Forget device" };
@@ -77,7 +79,9 @@ namespace LinkDeck.App.Forms
             permissions.Columns.Add(new DataGridViewCheckBoxColumn { HeaderText = "Receive", FillWeight = 74 });
             permissions.Columns.Add(new DataGridViewCheckBoxColumn { HeaderText = "Send", FillWeight = 60 });
             foreach (DataGridViewColumn col in permissions.Columns) col.SortMode = DataGridViewColumnSortMode.NotSortable;
-            Place(permissions, 351, 62, 438, 411);
+            Place(permissions, 351, 62, 438, 353);
+            Place(trustScreen, 351, 421, 438, 25);
+            Place(trustAudio, 351, 448, 438, 25);
             Caption("PC off means blocked globally. Checks are saved local grants. Send includes replies. Screen sharing needs both directions and separate input permission for control.", 351, 480, 438, 50);
             Place(revoke, 351, 532, 108, 32);
             Place(save, 550, 532, 124, 32);

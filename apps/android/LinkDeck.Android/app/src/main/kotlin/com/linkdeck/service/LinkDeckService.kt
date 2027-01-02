@@ -21,6 +21,9 @@ import com.linkdeck.MainActivity
 import com.linkdeck.R
 import com.linkdeck.receiver.CallStateReceiver
 import com.linkdeck.widget.MediaControlWidgetUpdater
+import com.linkdeck.plugins.PcMediaState
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -190,7 +193,7 @@ class LinkDeckService : Service() {
         val clipboardPlugin = ClipboardPlugin(this@LinkDeckService, preferences, connectionManager, fileTransferManager)
         val powerPlugin = PowerPlugin(connectionManager)
         val inputPlugin = InputPlugin(connectionManager)
-        val notifPlugin = NotificationMirrorPlugin(this@LinkDeckService, connectionManager)
+        val notifPlugin = NotificationMirrorPlugin(this@LinkDeckService)
         // Resolve the active listener at action time, whichever service started first.
         notifPlugin.onReplyReceived = { key, text ->
             LinkDeckNotificationListenerService.instance?.replyToNotification(key, text)
@@ -240,7 +243,9 @@ class LinkDeckService : Service() {
         }
 
         serviceScope.launch {
-            mediaPlugin.pcMediaState.collect { state ->
+            combine(activeTargetDeviceIdFlow, connectionManager.activeConnections, mediaPlugin.sessions) { id, peers, sessions ->
+                id?.let { peers[it] }?.let { sessions[it] } ?: PcMediaState()
+            }.distinctUntilChanged().collect { state ->
                 mediaSessionManager.updateMediaState(state)
                 MediaControlWidgetUpdater.update(this@LinkDeckService, state)
             }
@@ -261,6 +266,7 @@ class LinkDeckService : Service() {
         // Monitor connections and update foreground notification
         serviceScope.launch {
             connectionManager.activeConnections.collect { connections ->
+                notifPlugin.pruneSessions()
                 if (connections.isNotEmpty()) {
                     if (activeTargetDeviceId == null || !connections.containsKey(activeTargetDeviceId)) {
                         activeTargetDeviceId = connections.values.first().remoteDeviceId
@@ -446,6 +452,10 @@ class LinkDeckService : Service() {
         } catch (_: Exception) {
         }
 
+        // Restore the alarm level before cancelling the plugin scope.
+        if (::pluginManager.isInitialized) {
+            (pluginManager.getPlugin("findphone") as? FindPhonePlugin)?.stopRinging()
+        }
         if (::discoveryManager.isInitialized) discoveryManager.stop()
         if (::connectionManager.isInitialized) connectionManager.stop()
         if (::pluginManager.isInitialized) {
